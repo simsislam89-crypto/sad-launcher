@@ -120,6 +120,17 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
     let instance = cfg.instance_dir();
     let _ = std::fs::create_dir_all(instance.join("mods"));
 
+    shared.game_stopped_by_user.store(false, Ordering::SeqCst);
+    shared.set_last_crash(None);
+    let log_path = {
+        let mut p = config::data_dir();
+        p.push("logs");
+        let _ = std::fs::create_dir_all(&p);
+        p.push(format!("game-{}.log", crate::util::file_stamp()));
+        p
+    };
+    shared.start_game_log(log_path.clone());
+
     // The hosted server's mods are the source of truth for the Madrid build:
     // anything its client is missing gets copied over — no «missing mods».
     // Other builds (modpacks, own builds) are never touched.
@@ -219,7 +230,7 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
         }
     }
 
-    let args = build_args(shared, cfg, &resolved, connect.map(|s| s.to_string()))?;
+    let (args, actual_mem) = build_args(shared, cfg, &resolved, connect.map(|s| s.to_string()))?;
     fps_defaults(&instance);
     if !madrid && matches!(loader, crate::loader::Loader::Forge | crate::loader::Loader::NeoForge) {
         quiet_version_check(&instance);
@@ -243,21 +254,13 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
         .spawn()
         .with_context(|| format!("Java не запустилась: {}", java.path))?;
 
-    let log_path = {
-        let mut p = config::data_dir();
-        p.push("logs");
-        let _ = std::fs::create_dir_all(&p);
-        p.push(format!("game-{}.log", crate::util::file_stamp()));
-        p
-    };
-    shared.start_game_log(log_path.clone());
     shared.push_game(format!(
         "[Madrid] {} · Java {} · {} МБ",
-        resolved.id, java.version, cfg.memory_mb
+        resolved.id, java.version, actual_mem
     ));
     shared.log(
         crate::shared::LogKind::Info,
-        format!("Запуск {} на Java {}", resolved.id, java.version),
+        format!("Запуск {} на Java {} ({} МБ)", resolved.id, java.version, actual_mem),
     );
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -297,6 +300,8 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
         let shared = shared.clone();
         let log_path_watch = log_path.clone();
         let launched_mods_dir = cfg.mods_dir();
+        let launched_instance = instance.clone();
+        let started_at = std::time::Instant::now();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(400));
             let mut guard = match shared.game.lock() {
@@ -316,8 +321,17 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
                     shared.game_running.store(false, Ordering::SeqCst);
                     shared.set_game_pid(0);
                     shared.push_game(format!("[Madrid] Игра завершилась · {status}"));
-                    if status.code() == Some(1) {
+                    let by_user = shared.game_stopped_by_user.load(Ordering::SeqCst);
+                    if !status.success() && !by_user {
                         heal_broken_mod(shared.clone(), &log_path_watch, &launched_mods_dir);
+                        let crash = diagnose_crash(
+                            &log_path_watch,
+                            &launched_instance,
+                            status.code(),
+                            started_at.elapsed(),
+                        );
+                        shared.push_game(format!("[Madrid] Причина вылета: {} — {}", crash.title, crash.hint));
+                        shared.set_last_crash(Some(crash));
                     }
                     break;
                 }
@@ -343,15 +357,98 @@ pub fn java_for(cfg: &Config, id: &str, major: u32) -> Option<crate::java::JavaI
     crate::java::pick_fitting(&cfg.java_path, major, loader)
 }
 
+/// Checks every required jar (`client_jar`, rule-allowed libraries, natives jars
+/// and `-p` module-path entries) exists and starts with a valid ZIP header.
+pub fn missing_required_files(game: &Path, resolved: &Resolved) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut check_jar = |p: PathBuf| {
+        if seen.insert(p.clone()) && !minecraft::is_valid_zip_file(&p) {
+            missing.push(p);
+        }
+    };
+
+    check_jar(resolved.client_jar.clone());
+
+    for lib in &resolved.json.libraries {
+        if !rules_allow(&lib.rules) {
+            continue;
+        }
+        let artifact = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
+        let natives_only = lib.natives.is_some() && artifact.is_none();
+        if !natives_only {
+            let rel = artifact
+                .and_then(|a| a.path.clone())
+                .or_else(|| maven_path(&lib.name));
+            if let Some(rel) = rel {
+                check_jar(game.join("libraries").join(rel));
+            }
+        }
+        if let Some(template) = lib.natives.as_ref().and_then(|n| n.get(crate::platform::MOJANG_OS)) {
+            let key = template.replace("${arch}", "64");
+            let art = lib
+                .downloads
+                .as_ref()
+                .and_then(|d| d.classifiers.as_ref())
+                .and_then(|c| c.get(&key));
+            let rel = art
+                .and_then(|a| a.path.clone())
+                .or_else(|| maven_path(&format!("{}:{key}", lib.name)));
+            if let Some(rel) = rel {
+                check_jar(game.join("libraries").join(rel));
+            }
+        }
+    }
+
+    if let Some(args) = &resolved.json.arguments {
+        let jvm = collect_args(&args.jvm);
+        let libs_str = game.join("libraries").display().to_string();
+        let mut iter = jvm.iter();
+        while let Some(arg) = iter.next() {
+            let val = if arg == "-p" || arg == "--module-path" {
+                iter.next().map(|s| s.as_str())
+            } else {
+                arg.strip_prefix("--module-path=")
+            };
+            if let Some(raw) = val {
+                let expanded = raw
+                    .replace("${library_directory}", &libs_str)
+                    .replace("${classpath_separator}", crate::platform::CLASSPATH_SEP);
+                for entry in expanded.split(crate::platform::CLASSPATH_SEP) {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() {
+                        check_jar(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    missing
+}
+
+/// True when `id` is structurally complete on disk (`client_jar`, libraries and `-p` modules).
+pub fn version_ready(game: &Path, id: &str) -> bool {
+    match resolve(game, id) {
+        Ok(r) => missing_required_files(game, &r).is_empty(),
+        Err(_) => false,
+    }
+}
+
 /// Whether version `id` can start right now without downloading anything.
 pub fn ready_to_launch(cfg: &Config, id: &str) -> bool {
-    match resolve(&cfg.game_dir(), id) {
-        Ok(r) => r.client_jar.exists() && java_for(cfg, id, r.java_major).is_some(),
+    let game = cfg.game_dir();
+    match resolve(&game, id) {
+        Ok(r) => {
+            java_for(cfg, id, r.java_major).is_some()
+                && missing_required_files(&game, &r).is_empty()
+        }
         Err(_) => false,
     }
 }
 
 pub fn stop(shared: &Arc<Shared>) -> bool {
+    shared.game_stopped_by_user.store(true, Ordering::SeqCst);
     if let Ok(mut guard) = shared.game.lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -389,7 +486,31 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-fn build_args(_shared: &Arc<Shared>, cfg: &Config, resolved: &Resolved, connect: Option<String>) -> Result<Vec<String>> {
+/// Effective client `-Xmx` memory in MiB:
+/// honours modpack `recommendedRam` when it safely fits the machine's RAM,
+/// and clamps over-configured `-Xmx` so the JVM never fails at startup.
+pub fn effective_memory_mb(cfg_mem: u32, pack_rec: u32, host_ram_mb: Option<u32>) -> u32 {
+    let base = cfg_mem.clamp(512, 32768);
+    if let Some(total) = host_ram_mb {
+        let safe_max = total.saturating_sub(2048).min(total * 3 / 4).max(2048);
+        let auto_ceiling = total.saturating_sub(3072).min(total * 3 / 4).max(2048);
+        let wanted = if pack_rec > base {
+            pack_rec.min(auto_ceiling).max(base)
+        } else {
+            base
+        };
+        wanted.clamp(512, safe_max)
+    } else {
+        base.max(pack_rec).clamp(512, 32768)
+    }
+}
+
+fn build_args(
+    _shared: &Arc<Shared>,
+    cfg: &Config,
+    resolved: &Resolved,
+    connect: Option<String>,
+) -> Result<(Vec<String>, u32)> {
     let game = cfg.game_dir();
     let instance = cfg.instance_dir();
     let assets = game.join("assets");
@@ -431,10 +552,12 @@ fn build_args(_shared: &Arc<Shared>, cfg: &Config, resolved: &Resolved, connect:
     map.insert("library_directory", libraries.display().to_string());
     map.insert("classpath", classpath(resolved, &game)?);
 
-    let mem = cfg.memory_mb.clamp(512, 32768);
+    let pack_rec = crate::profiles::get_active_profile(cfg).recommended_ram_mb;
+    let mem = effective_memory_mb(cfg.memory_mb, pack_rec, crate::platform::total_ram_mb());
+    let xms = (mem / 4).clamp(512, 1024);
     let mut out: Vec<String> = vec![
         format!("-Xmx{mem}M"),
-        format!("-Xms{}M", (mem / 2).max(512)),
+        format!("-Xms{xms}M"),
         "-Dfile.encoding=UTF-8".into(),
         "-Dminecraft.launcher.brand=SadLauncher".into(),
         format!("-Dminecraft.launcher.version={}", config::VERSION),
@@ -446,7 +569,7 @@ fn build_args(_shared: &Arc<Shared>, cfg: &Config, resolved: &Resolved, connect:
         config::data_dir().join("logs").join("jvm-crash-%p.log").display()
     ));
 
-    let jvm_args = match &resolved.json.arguments {
+    let mut jvm_args = match &resolved.json.arguments {
         Some(args) if !args.jvm.is_empty() => collect_args(&args.jvm),
         _ => {
             let mut legacy: Vec<String> = Vec::new();
@@ -463,6 +586,17 @@ fn build_args(_shared: &Arc<Shared>, cfg: &Config, resolved: &Resolved, connect:
             legacy
         }
     };
+    // Legacy vanilla parent + modern loader child can supply `arguments.jvm`
+    // without `-Djava.library.path` or `-cp` — ensure both are present.
+    let has_lib_path = jvm_args.iter().any(|a| a.starts_with("-Djava.library.path="));
+    if !has_lib_path {
+        jvm_args.push("-Djava.library.path=${natives_directory}".into());
+    }
+    let has_cp = jvm_args.iter().any(|a| a == "-cp" || a == "-classpath");
+    if !has_cp {
+        jvm_args.push("-cp".into());
+        jvm_args.push("${classpath}".into());
+    }
     let jar_name = resolved
         .client_jar
         .file_name()
@@ -524,7 +658,7 @@ fn build_args(_shared: &Arc<Shared>, cfg: &Config, resolved: &Resolved, connect:
             }
         }
     }
-    Ok(out)
+    Ok((out, mem))
 }
 
 fn split_host_port(addr: &str) -> (&str, &str) {
@@ -659,15 +793,17 @@ fn collect_args(items: &[ArgItem]) -> Vec<String> {
 
 fn classpath(resolved: &Resolved, game: &Path) -> Result<String> {
     let mut entries: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_paths: HashMap<String, usize> = HashMap::new();
+    let mut seen_coords: HashMap<(String, String, String), usize> = HashMap::new();
     for lib in &resolved.json.libraries {
         if !rules_allow(&lib.rules) {
             continue;
         }
-        let rel = lib
-            .downloads
-            .as_ref()
-            .and_then(|d| d.artifact.as_ref())
+        let artifact = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
+        if lib.natives.is_some() && artifact.is_none() {
+            continue;
+        }
+        let rel = artifact
             .and_then(|a| a.path.clone())
             .or_else(|| maven_path(&lib.name));
         let Some(rel) = rel else {
@@ -676,7 +812,21 @@ fn classpath(resolved: &Resolved, game: &Path) -> Result<String> {
         let path = game.join("libraries").join(rel);
         if path.exists() {
             let text = path.display().to_string();
-            if seen.insert(text.clone()) {
+            let coord = minecraft::maven_coord_key(&lib.name);
+            if let Some(key) = coord {
+                if let Some(&idx) = seen_coords.get(&key) {
+                    // Loader library overrides vanilla library with same group:artifact:classifier.
+                    entries[idx] = text.clone();
+                    seen_paths.insert(text, idx);
+                    continue;
+                }
+                let idx = entries.len();
+                seen_coords.insert(key, idx);
+                seen_paths.insert(text.clone(), idx);
+                entries.push(text);
+            } else if !seen_paths.contains_key(&text) {
+                let idx = entries.len();
+                seen_paths.insert(text.clone(), idx);
                 entries.push(text);
             }
         }
@@ -688,7 +838,7 @@ fn classpath(resolved: &Resolved, game: &Path) -> Result<String> {
         );
     }
     let jar = resolved.client_jar.display().to_string();
-    if seen.insert(jar.clone()) {
+    if !seen_paths.contains_key(&jar) {
         entries.push(jar);
     }
     Ok(entries.join(crate::platform::CLASSPATH_SEP))
@@ -719,7 +869,8 @@ const SERVICE_FILES: [&str; 2] = [
 ];
 
 /// Service providers a jar declares for ModLauncher whose classes are not
-/// inside the jar. Such a jar stops the game with «Provider … not found».
+/// inside the jar (including `META-INF/versions/` multi-release entries and
+/// nested `META-INF/jarjar/*.jar`).
 pub fn missing_providers(jar: &Path) -> Vec<String> {
     use std::io::Read;
     let Ok(file) = std::fs::File::open(jar) else { return Vec::new() };
@@ -737,35 +888,118 @@ pub fn missing_providers(jar: &Path) -> Vec<String> {
             }
         }
     }
-    providers
-        .into_iter()
-        .filter(|p| zip.by_name(&format!("{}.class", p.replace('.', "/"))).is_err())
-        .collect()
+    if providers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_names: Vec<String> = Vec::with_capacity(zip.len());
+    let mut jarjar_entries: Vec<String> = Vec::new();
+    for name in zip.file_names() {
+        let s = name.to_string();
+        if s.starts_with("META-INF/jarjar/") && s.to_ascii_lowercase().ends_with(".jar") {
+            jarjar_entries.push(s.clone());
+        }
+        all_names.push(s);
+    }
+
+    let mut still_missing = Vec::new();
+    for p in providers {
+        let rel = format!("{}.class", p.replace('.', "/"));
+        let direct_or_mr = all_names.iter().any(|n| {
+            n == &rel
+                || (n.starts_with("META-INF/versions/")
+                    && n.ends_with(&rel)
+                    && n.as_bytes().get(n.len().saturating_sub(rel.len() + 1)) == Some(&b'/'))
+        });
+        if !direct_or_mr {
+            still_missing.push((p, rel));
+        }
+    }
+    if still_missing.is_empty() || jarjar_entries.is_empty() {
+        return still_missing.into_iter().map(|(p, _)| p).collect();
+    }
+
+    for jname in jarjar_entries {
+        let Ok(mut entry) = zip.by_name(&jname) else { continue };
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(inner) = zip::ZipArchive::new(std::io::Cursor::new(buf)) else { continue };
+        let inner_names: std::collections::HashSet<String> = inner.file_names().map(str::to_string).collect();
+        still_missing.retain(|(_, rel)| !inner_names.contains(rel));
+        if still_missing.is_empty() {
+            break;
+        }
+    }
+    still_missing.into_iter().map(|(p, _)| p).collect()
+}
+
+fn has_valid_mods_toml(zip: &mut zip::ZipArchive<std::io::BufReader<std::fs::File>>, name: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut entry) = zip.by_name(name) else {
+        return false;
+    };
+    let mut text = String::new();
+    if entry.read_to_string(&mut text).is_err() {
+        return false;
+    }
+    let trimmed = text.trim();
+    !trimmed.is_empty() && (trimmed.contains("modLoader") || trimmed.contains("[[mods]]"))
+}
+
+fn has_sinytra_connector(mods_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if !low.ends_with(".jar") || (!low.contains("connector") && !low.contains("sinytra")) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else { continue };
+        if let Ok(mut entry) = zip.by_name("META-INF/mods.toml") {
+            let mut text = String::new();
+            if std::io::Read::read_to_string(&mut entry, &mut text).is_ok() {
+                let low_toml = text.to_ascii_lowercase();
+                if low_toml.contains("connectormod") || low_toml.contains("sinytra") {
+                    return true;
+                }
+            }
+        }
+        if zip.by_name("META-INF/neoforge.mods.toml").is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a jar cannot load on `loader` at all: a Fabric/Quilt-only mod
-/// in a Forge/NeoForge build (Forge stops on it), a broken archive, or a
-/// service provider that is declared but missing.
+/// in a Forge/NeoForge build (unless Sinytra Connector is installed), a
+/// broken archive, or a declared ModLauncher service provider that is missing.
+#[allow(dead_code)]
 pub fn incompatible(jar: &Path, loader: crate::loader::Loader) -> bool {
+    incompatible_ex(jar, loader, false)
+}
+
+pub fn incompatible_ex(jar: &Path, loader: crate::loader::Loader, allow_fabric: bool) -> bool {
     use crate::loader::Loader;
     let Ok(file) = std::fs::File::open(jar) else { return false };
     let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
         return true; // not a zip: every loader dies on it
     };
-    let has = |zip: &mut zip::ZipArchive<_>, n: &str| zip.by_name(n).is_ok();
-    let forge_toml = has(&mut zip, "META-INF/mods.toml");
-    let neo_toml = has(&mut zip, "META-INF/neoforge.mods.toml");
-    let fabric = has(&mut zip, "fabric.mod.json") || has(&mut zip, "quilt.mod.json");
+    let valid_forge_toml = has_valid_mods_toml(&mut zip, "META-INF/mods.toml");
+    let valid_neo_toml = has_valid_mods_toml(&mut zip, "META-INF/neoforge.mods.toml");
+    let fabric = zip.by_name("fabric.mod.json").is_ok() || zip.by_name("quilt.mod.json").is_ok();
     drop(zip);
-    let name = jar.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
     let wrong_loader = match loader {
-        Loader::Forge => {
-            (fabric && !forge_toml)
-                // Multi-loader jars named «…-fabric…» carry a toml Forge
-                // rejects as «corrupt or misconfigured».
-                || (fabric && name.contains("fabric") && !name.contains("forge"))
-        }
-        Loader::NeoForge => fabric && !forge_toml && !neo_toml,
+        Loader::Forge => fabric && !valid_forge_toml && !allow_fabric,
+        Loader::NeoForge => fabric && !valid_forge_toml && !valid_neo_toml && !allow_fabric,
         _ => false,
     };
     wrong_loader || (matches!(loader, Loader::Forge | Loader::NeoForge) && !missing_providers(jar).is_empty())
@@ -822,17 +1056,156 @@ fn with_version_check_off(text: &str) -> Option<String> {
 pub fn preflight_mods(mods_dir: &Path, loader: crate::loader::Loader) -> Vec<String> {
     let mut off = Vec::new();
     let Ok(entries) = std::fs::read_dir(mods_dir) else { return off };
+    let allow_fabric = matches!(loader, crate::loader::Loader::Forge | crate::loader::Loader::NeoForge)
+        && has_sinytra_connector(mods_dir);
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
         if !name.to_lowercase().ends_with(".jar") || !path.is_file() {
             continue;
         }
-        if incompatible(&path, loader) && std::fs::rename(&path, mods_dir.join(format!("{name}.disabled"))).is_ok() {
+        if incompatible_ex(&path, loader, allow_fabric)
+            && std::fs::rename(&path, mods_dir.join(format!("{name}.disabled"))).is_ok()
+        {
             off.push(name);
         }
     }
     off
+}
+
+/// Classifies a non-zero game exit log into `(title, hint, can_repair)`.
+pub fn diagnose_crash_text(text: &str, exit_code: Option<i32>, ran_for: Duration) -> (String, String, bool) {
+    let low = text.to_ascii_lowercase();
+    if low.contains("outofmemoryerror")
+        || low.contains("could not reserve enough space")
+        || low.contains("paging file is too small")
+        || low.contains("unable to allocate")
+    {
+        return (
+            "Не хватило оперативной памяти".into(),
+            "Увеличь или уменьши выделенную ОЗУ (4–6 ГБ) в Настройках и закрой тяжёлые программы.".into(),
+            false,
+        );
+    }
+    if low.contains("invalid maximum heap size")
+        || low.contains("could not create the java virtual machine")
+        || low.contains("unsupportedclassversionerror")
+        || low.contains("has been compiled by a more recent version of the java runtime")
+    {
+        return (
+            "Неподходящая версия или разрядность Java".into(),
+            "Нажми «Починить версию» — лаунчер скачает 64-битную Java нужной версии.".into(),
+            true,
+        );
+    }
+    if low.contains("could not find or load main class")
+        || low.contains("java.lang.module.findexception")
+        || low.contains("resolutionexception")
+        || low.contains("layerinstantiationexception")
+        || low.contains("noclassdeffounderror")
+        || low.contains("zipexception")
+        || low.contains("error in opening zip file")
+    {
+        return (
+            "Повреждены или отсутствуют файлы версии/библиотеки".into(),
+            "Нажми «Починить версию» — лаунчер докачает недостающие библиотеки и загрузчик.".into(),
+            true,
+        );
+    }
+    if low.contains("glfw error")
+        || low.contains("pixel format not accelerated")
+        || low.contains("nvoglv64")
+        || low.contains("atio6axx")
+        || low.contains("ig75icd")
+    {
+        return (
+            "Ошибка видеодрайвера OpenGL".into(),
+            "Обнови драйвер видеокарты (NVIDIA / AMD / Intel) и попробуй запустить снова.".into(),
+            false,
+        );
+    }
+    if low.contains("missing or unsupported mandatory dependencies")
+        || low.contains("missing required dependencies")
+        || low.contains("requires mod")
+    {
+        let detail = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| {
+                let llow = l.to_ascii_lowercase();
+                !l.is_empty()
+                    && (llow.contains("missing or unsupported mandatory dependencies")
+                        || llow.contains("missing required dependencies")
+                        || llow.contains("requires mod"))
+            })
+            .map(|l| crate::views::truncate(l, 150))
+            .unwrap_or_else(|| {
+                "Не все обязательные моды-зависимости скачаны. Попробуй «Докачать» или проверь лог.".into()
+            });
+        return (
+            "Не хватает зависимостей модов".into(),
+            detail,
+            false,
+        );
+    }
+    let detail = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| {
+            !l.is_empty()
+                && (l.contains("Caused by:")
+                    || l.contains("ModLoadingException")
+                    || l.contains("Missing or unsupported mandatory dependencies")
+                    || l.contains("MixinApplyError")
+                    || l.contains("Failed to complete lifecycle event")
+                    || l.contains("Exception:"))
+        })
+        .map(|l| crate::views::truncate(l, 150))
+        .unwrap_or_default();
+
+    let code_str = exit_code.map(|c| format!("код {c}")).unwrap_or_else(|| "аварийный выход".into());
+    if !detail.is_empty() {
+        return (
+            format!("Игра вылетела ({code_str})"),
+            detail,
+            false,
+        );
+    }
+    if ran_for < Duration::from_secs(15) {
+        (
+            format!("Игра сразу вылетела ({code_str})"),
+            "Открой лог игры, чтобы увидеть точную ошибку.".into(),
+            true,
+        )
+    } else {
+        (
+            format!("Игра завершилась с ошибкой ({code_str})"),
+            "Проверь лог игры на наличие конфликта модов.".into(),
+            false,
+        )
+    }
+}
+
+fn diagnose_crash(log_path: &Path, _instance: &Path, exit_code: Option<i32>, ran_for: Duration) -> crate::shared::CrashInfo {
+    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let tail = if text.len() > 256 * 1024 {
+        let mut idx = text.len() - 256 * 1024;
+        while !text.is_char_boundary(idx) && idx < text.len() {
+            idx += 1;
+        }
+        &text[idx..]
+    } else {
+        text.as_str()
+    };
+    let (title, hint, can_repair) = diagnose_crash_text(tail, exit_code, ran_for);
+    crate::shared::CrashInfo {
+        title,
+        hint,
+        log_path: log_path.to_path_buf(),
+        can_repair,
+    }
 }
 
 /// When ModLauncher dies with `Provider ... not found`, the jar that carries
@@ -1131,5 +1504,157 @@ x = 1
             }
         }
         panic!("no menu after 4 attempts");
+    }
+
+    fn write_test_zip(path: &Path, entry: &str, body: &[u8]) {
+        use std::io::Write;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let f = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        z.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(body).unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn version_ready_and_classpath_catch_corrupt_jars_and_duplicates() {
+        let game = std::env::temp_dir().join(format!("sad-vready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(game.join("versions/1.20.1")).unwrap();
+        std::fs::create_dir_all(game.join("versions/1.20.1-forge-47.4.28")).unwrap();
+
+        let parent_json = r#"{
+            "id": "1.20.1",
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.5", "downloads": {"artifact": {"path": "org/ow2/asm/asm/9.5/asm-9.5.jar", "url": "https://x"}}}
+            ]
+        }"#;
+        let child_json = r#"{
+            "id": "1.20.1-forge-47.4.28",
+            "inheritsFrom": "1.20.1",
+            "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "arguments": {"jvm": ["-p", "${library_directory}/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar"], "game": []},
+            "libraries": [
+                {"name": "org.ow2.asm:asm:9.7", "downloads": {"artifact": {"path": "org/ow2/asm/asm/9.7/asm-9.7.jar", "url": "https://x"}}},
+                {"name": "cpw.mods:bootstraplauncher:1.1.2", "downloads": {"artifact": {"path": "cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar", "url": "https://x"}}}
+            ]
+        }"#;
+        std::fs::write(game.join("versions/1.20.1/1.20.1.json"), parent_json).unwrap();
+        std::fs::write(game.join("versions/1.20.1-forge-47.4.28/1.20.1-forge-47.4.28.json"), child_json).unwrap();
+
+        let client_jar = game.join("versions/1.20.1/1.20.1.jar");
+        let asm_old = game.join("libraries/org/ow2/asm/asm/9.5/asm-9.5.jar");
+        let asm_new = game.join("libraries/org/ow2/asm/asm/9.7/asm-9.7.jar");
+        let boot = game.join("libraries/cpw/mods/bootstraplauncher/1.1.2/bootstraplauncher-1.1.2.jar");
+        for p in [&client_jar, &asm_old, &asm_new, &boot] {
+            write_test_zip(p, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n");
+        }
+
+        assert!(super::version_ready(&game, "1.20.1-forge-47.4.28"));
+        let resolved = super::resolve(&game, "1.20.1-forge-47.4.28").unwrap();
+        let cp = super::classpath(&resolved, &game).unwrap();
+        assert!(cp.contains("asm-9.7.jar"));
+        assert!(!cp.contains("asm-9.5.jar"));
+
+        // Corrupt a library with HTML -> must fail readiness.
+        std::fs::write(&asm_new, b"<html>502 Bad Gateway</html>").unwrap();
+        assert!(!super::version_ready(&game, "1.20.1-forge-47.4.28"));
+
+        // Restore jar, remove module-path jar -> must still fail readiness.
+        write_test_zip(&asm_new, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n");
+        std::fs::remove_file(&boot).unwrap();
+        assert!(!super::version_ready(&game, "1.20.1-forge-47.4.28"));
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn effective_memory_mb_respects_pack_and_host_limits() {
+        assert_eq!(super::effective_memory_mb(4096, 6144, Some(16384)), 6144);
+        assert_eq!(super::effective_memory_mb(4096, 6144, Some(8192)), 5120);
+        assert_eq!(super::effective_memory_mb(4096, 6144, Some(4096)), 2048);
+        assert_eq!(super::effective_memory_mb(8192, 4096, Some(16384)), 8192);
+        assert_eq!(super::effective_memory_mb(4096, 6144, None), 6144);
+    }
+
+    #[test]
+    fn diagnose_crash_text_classifies_failures() {
+        let (t1, _, r1) = super::diagnose_crash_text("java.lang.OutOfMemoryError: Java heap space", Some(1), Duration::from_secs(20));
+        assert!(t1.contains("памяти") && !r1);
+
+        let (t2, _, r2) = super::diagnose_crash_text("Missing or unsupported mandatory dependencies: create", Some(1), Duration::from_secs(18));
+        assert!(t2.contains("модов") && !r2);
+
+        let (t3, _, r3) = super::diagnose_crash_text("", Some(-1073740791), Duration::from_secs(2));
+        assert!(t3.contains("вылетела") && r3);
+
+        let (t4, _, r4) = super::diagnose_crash_text("GLFW error 65542: WGL: The driver does not appear to support OpenGL", Some(1), Duration::from_secs(5));
+        assert!(t4.contains("OpenGL") && !r4);
+
+        let (t5, _, r5) = super::diagnose_crash_text("Error: Invalid maximum heap size: -Xmx4096M", Some(1), Duration::from_secs(1));
+        assert!(t5.contains("Java") && r5);
+
+        let (t6, _, r6) = super::diagnose_crash_text("java.util.zip.ZipException: error in opening zip file", Some(1), Duration::from_secs(2));
+        assert!(r6, "expected can_repair=true for ZipException, got title={t6}");
+    }
+
+    #[test]
+    fn sinytra_connector_and_multirelease_providers_are_respected() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sad-sinytra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Multi-release service provider must NOT be treated as missing.
+        let mr_jar = dir.join("multirel.jar");
+        {
+            let f = std::fs::File::create(&mr_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("META-INF/services/cpw.mods.modlauncher.api.IModLocator", opts).unwrap();
+            z.write_all(b"com.example.MyLocator\n").unwrap();
+            z.start_file("META-INF/versions/17/com/example/MyLocator.class", opts).unwrap();
+            z.write_all(b"class").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(super::missing_providers(&mr_jar).is_empty());
+
+        // Broken HTML disguised as jar must be flagged incompatible.
+        let html_jar = dir.join("corrupt.jar");
+        std::fs::write(&html_jar, b"<html>not a jar</html>").unwrap();
+        assert!(super::incompatible(&html_jar, crate::loader::Loader::NeoForge));
+
+        // With Sinytra Connector present, Forgified Fabric API is kept!
+        write_test_zip(&dir.join("Connector-1.0.0.jar"), "META-INF/neoforge.mods.toml", b"modLoader=\"javafml\"\n[[mods]]\n");
+        make_fabric(&dir.join("forgified-fabric-api-0.92.jar"));
+        let disabled = super::preflight_mods(&dir, crate::loader::Loader::NeoForge);
+        assert!(!disabled.contains(&"forgified-fabric-api-0.92.jar".to_string()));
+        assert!(disabled.contains(&"corrupt.jar".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_parent_with_loader_child_keeps_natives_and_classpath() {
+        let game = std::env::temp_dir().join(format!("sad-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        std::fs::create_dir_all(game.join("versions/1.12.2")).unwrap();
+        std::fs::create_dir_all(game.join("versions/1.12.2-forge")).unwrap();
+
+        let parent = r#"{"id":"1.12.2","mainClass":"net.minecraft.client.main.Main","minecraftArguments":"--username ${auth_player_name}","libraries":[]}"#;
+        let child = r#"{"id":"1.12.2-forge","inheritsFrom":"1.12.2","mainClass":"net.minecraft.launchwrapper.Launch","arguments":{"jvm":["-Dfml.ignorePatchDiscrepancies=true"],"game":[]},"libraries":[]}"#;
+        std::fs::write(game.join("versions/1.12.2/1.12.2.json"), parent).unwrap();
+        std::fs::write(game.join("versions/1.12.2-forge/1.12.2-forge.json"), child).unwrap();
+        write_test_zip(&game.join("versions/1.12.2/1.12.2.jar"), "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n");
+
+        let resolved = super::resolve(&game, "1.12.2-forge").unwrap();
+        let mut cfg = Config::default();
+        cfg.game_dir = game.display().to_string();
+        let shared = crate::app::new_shared(cfg.clone());
+        let (args, _) = super::build_args(&shared, &cfg, &resolved, None).unwrap();
+        assert!(args.iter().any(|a| a.starts_with("-Djava.library.path=")));
+        assert!(args.iter().any(|a| a == "-cp"));
+        let _ = std::fs::remove_dir_all(&game);
     }
 }

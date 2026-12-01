@@ -105,6 +105,28 @@ pub fn java_in(home: &std::path::Path) -> std::path::PathBuf {
     home.join("bin").join(JAVA_BIN)
 }
 
+/// Total physical RAM in MiB on this machine.
+pub fn total_ram_mb() -> Option<u32> {
+    static RAM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            crate::win::total_ram_mb()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+            let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+            Some((kb / 1024).min(u32::MAX as u64) as u32)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
+    })
+}
+
 /// Marks a downloaded program as executable (no-op on Windows).
 pub fn make_executable(path: &std::path::Path) {
     #[cfg(unix)]

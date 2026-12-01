@@ -49,6 +49,9 @@ pub struct Profile {
     /// Optional custom folder for this build; empty = default `profiles/<id>`.
     #[serde(default)]
     pub custom_dir: String,
+    /// Память, которую рекомендует автор модпака (из manifest.json), МБ; 0 = не указана.
+    #[serde(default)]
+    pub recommended_ram_mb: u32,
 }
 
 /// Which version of a pack a build holds.
@@ -57,6 +60,7 @@ pub struct PackStamp {
     pub file: String,
     pub version: String,
     pub date: String,
+    pub recommended_ram_mb: u32,
 }
 
 impl Profile {
@@ -79,6 +83,7 @@ impl Profile {
             pack_version: String::new(),
             pack_date: String::new(),
             custom_dir: String::new(),
+            recommended_ram_mb: 0,
         }
     }
 }
@@ -255,6 +260,7 @@ pub fn create_custom_profile(
         pack_version: String::new(),
         pack_date: String::new(),
         custom_dir: custom_dir.trim().to_string(),
+        recommended_ram_mb: 0,
     };
     profiles.push(profile.clone());
     save_profiles(&profiles)?;
@@ -289,6 +295,7 @@ pub fn upsert_version_profile(cfg: &Config, spec: &Spec, version_id: &str) -> Re
         pack_version: String::new(),
         pack_date: String::new(),
         custom_dir: String::new(),
+        recommended_ram_mb: 0,
     };
     profiles.push(profile.clone());
     save_profiles(&profiles)?;
@@ -333,6 +340,9 @@ pub fn upsert_modpack_profile(
             p.pack_file = stamp.file.clone();
             p.pack_version = stamp.version.clone();
             p.pack_date = stamp.date.clone();
+            if stamp.recommended_ram_mb > 0 {
+                p.recommended_ram_mb = stamp.recommended_ram_mb;
+            }
             let p = p.clone();
             clear_for_reinstall(&cfg.instance_dir_for(&p.id));
             p
@@ -353,6 +363,7 @@ pub fn upsert_modpack_profile(
                 pack_version: stamp.version.clone(),
                 pack_date: stamp.date.clone(),
                 custom_dir: String::new(),
+                recommended_ram_mb: stamp.recommended_ram_mb,
             };
             profiles.push(p.clone());
             p

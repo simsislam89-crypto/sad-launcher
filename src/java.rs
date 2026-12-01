@@ -72,16 +72,31 @@ pub fn cached_all() -> Vec<JavaInfo> {
         .unwrap_or_default()
 }
 
+/// True when this JVM matches the OS word size (on 64-bit Windows, 32-bit
+/// Java crashes immediately with `-Xmx2048M`+ so it must never be picked).
+pub fn usable_bits(j: &JavaInfo) -> bool {
+    if cfg!(target_pointer_width = "64") {
+        j.bits >= 64
+    } else {
+        true
+    }
+}
+
+/// Pure selector shared by `pick_fitting` and `fitting_cached`.
+pub fn select_fitting(list: &[JavaInfo], major: u32, loader: crate::loader::Loader) -> Option<JavaInfo> {
+    if let Some(exact) = list.iter().find(|j| usable_bits(j) && j.major == major) {
+        return Some(exact.clone());
+    }
+    list.iter()
+        .filter(|j| usable_bits(j) && crate::loader::java_fits(j.major, major, loader))
+        .min_by_key(|j| j.major)
+        .cloned()
+}
+
 /// The Java that would run a build (same rule as `pick_fitting`), taken
 /// from the cached probe.
 pub fn fitting_cached(major: u32, loader: crate::loader::Loader) -> Option<JavaInfo> {
-    let all = cached_all();
-    if let Some(exact) = all.iter().find(|j| j.major == major) {
-        return Some(exact.clone());
-    }
-    all.into_iter()
-        .filter(|j| crate::loader::java_fits(j.major, major, loader))
-        .min_by_key(|j| j.major)
+    select_fitting(&cached_all(), major, loader)
 }
 
 pub fn invalidate_probe() {
@@ -114,13 +129,7 @@ pub fn probe(custom: &str) -> Option<JavaInfo> {
 /// Java that can actually run a build: the exact major first, otherwise the
 /// smallest newer one the loader tolerates (Forge wants the exact major).
 pub fn pick_fitting(custom: &str, major: u32, loader: crate::loader::Loader) -> Option<JavaInfo> {
-    let all = probe_all(custom);
-    if let Some(exact) = all.iter().find(|j| j.major == major) {
-        return Some(exact.clone());
-    }
-    all.into_iter()
-        .filter(|j| crate::loader::java_fits(j.major, major, loader))
-        .min_by_key(|j| j.major)
+    select_fitting(&probe_all(custom), major, loader)
 }
 
 fn candidates(custom: &str) -> Vec<PathBuf> {
@@ -504,5 +513,37 @@ mod tests {
         assert_eq!(required_for("1.20.6"), 21);
         assert_eq!(required_for("1.21"), 21);
         assert_eq!(required_for("1.21.4"), 21);
+    }
+
+    #[test]
+    fn select_fitting_rejects_32bit_and_respects_loader_bounds() {
+        let mk = |major: u32, bits: u32, tag: &str| super::JavaInfo {
+            path: format!("java-{major}-{bits}-{tag}"),
+            major,
+            bits,
+            version: format!("{major}.0.1"),
+        };
+        let list = vec![
+            mk(17, 32, "32bit"),
+            mk(21, 64, "64bit-21"),
+            mk(17, 64, "64bit-17"),
+            mk(23, 64, "64bit-23"),
+        ];
+        let picked = super::select_fitting(&list, 17, crate::loader::Loader::Forge).unwrap();
+        assert_eq!((picked.major, picked.bits), (17, 64));
+
+        // If only 32-bit JVM is present on a 64-bit host, never pick it.
+        let only_32 = vec![mk(17, 32, "only32")];
+        let picked_32 = super::select_fitting(&only_32, 17, crate::loader::Loader::Vanilla);
+        if cfg!(target_pointer_width = "64") {
+            assert!(picked_32.is_none());
+        } else {
+            assert!(picked_32.is_some());
+        }
+
+        // Forge ceiling refuses Java 23 when Java 21 is required and absent.
+        let only_23 = vec![mk(23, 64, "23")];
+        assert!(super::select_fitting(&only_23, 21, crate::loader::Loader::Forge).is_none());
+        assert!(super::select_fitting(&only_23, 21, crate::loader::Loader::Vanilla).is_some());
     }
 }

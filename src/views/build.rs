@@ -256,10 +256,13 @@ impl Launcher {
                 };
                 widgets::badge(ui, skin, kind_badge, false);
                 ui.add_space(6.0);
-                ui.label(
+                widgets::lead_text(
+                    ui,
+                    235.0,
                     RichText::new(&current_profile.name)
                         .font(theme::display(20.0))
                         .color(skin.ink()),
+                    false,
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -354,7 +357,7 @@ impl Launcher {
                                     format!("Вышла версия {} · {date} ({ago})", super::truncate(&newer.name, 40))
                                 };
                                 ui.label(RichText::new(text).font(theme::body(12.0)).color(skin.ink()));
-                                let busy = self.mod_task.is_some();
+                                let busy = self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false);
                                 if widgets::button_sized(ui, skin, "Обновить сборку", Btn::Primary, !busy, 26.0, 11.0, 12.0)
                                     .on_hover_text("Скачать новую версию пака в эту же сборку — миры, скриншоты и настройки останутся")
                                     .clicked()
@@ -469,6 +472,7 @@ impl Launcher {
         if let Some(target) = switch_to {
             match profiles::switch_profile(&mut self.cfg, &target) {
                 Ok(_) => {
+                    self.invalidate_profile_state();
                     self.toast("Сборка активирована для запуска!");
                     self.touch_mods();
                 }
@@ -542,7 +546,7 @@ impl Launcher {
         }
 
         if open_mods_dir {
-            let p_dir = profiles::profile_mods_dir(&self.cfg, &current_profile.id);
+            let p_dir = self.cfg.instance_dir_for(&current_profile.id);
             let _ = std::fs::create_dir_all(&p_dir);
             crate::util::open_path(&p_dir);
         }

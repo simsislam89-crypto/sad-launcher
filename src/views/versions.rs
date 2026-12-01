@@ -63,21 +63,31 @@ impl Launcher {
                 crate::icons::paint(ui.painter(), r.shrink(8.0), Icon::Layers, skin.ink(), 1.5);
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 250.0).max(160.0));
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(
-                        RichText::new(format!("Для сборки «{}»", truncate(&profile.name, 32)))
-                            .font(theme::body(12.0))
-                            .color(skin.faint()),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Для сборки «{}»", truncate(&profile.name, 32)))
+                                .font(theme::body(12.0))
+                                .color(skin.faint()),
+                        )
+                        .truncate(),
                     );
-                    ui.label(RichText::new(spec.title()).font(theme::display(18.0)).color(skin.ink()));
-                    ui.label(
-                        RichText::new(match (&compatible, installing_compatible) {
-                            (_, true) => "ставится сейчас — игра откроется сама".to_string(),
-                            (Some(id), _) => format!("установлена · {id}"),
-                            (None, _) => "не установлена — скачается при запуске вместе с Java".to_string(),
-                        })
-                        .font(theme::mono(9.5))
-                        .color(skin.faint()),
+                    ui.add(
+                        egui::Label::new(RichText::new(spec.title()).font(theme::display(18.0)).color(skin.ink()))
+                            .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(match (&compatible, installing_compatible) {
+                                (_, true) => "ставится сейчас — игра откроется сама".to_string(),
+                                (Some(id), _) => format!("установлена · {id}"),
+                                (None, _) => "не установлена — скачается при запуске вместе с Java".to_string(),
+                            })
+                            .font(theme::mono(9.5))
+                            .color(skin.faint()),
+                        )
+                        .truncate(),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -99,10 +109,13 @@ impl Launcher {
             theme::card_frame(skin).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(
+                    widgets::lead_text(
+                        ui,
+                        145.0,
                         RichText::new(format!("{title} · {}", truncate(stage, 60)))
                             .font(theme::body(12.5))
                             .color(skin.dim()),
+                        false,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !*finished && widgets::button_sized(ui, skin, "Отменить", Btn::Ghost, true, 24.0, 10.5, 9.5).clicked() {
@@ -348,7 +361,7 @@ impl Launcher {
             self.cfg.selected_version = id;
             self.save_cfg();
             self.touch_mods();
-            self.launch_to(None);
+            self.play(None);
         }
         if let Some(dir) = folder_req {
             util::open_path(&dir);

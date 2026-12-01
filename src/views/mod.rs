@@ -88,7 +88,7 @@ pub fn play_button(ui: &mut Ui, skin: &Skin, running: bool) -> Response {
     icons::paint(
         ui.painter(),
         Rect::from_center_size(
-            Pos2::new(rect.left() + 28.0, rect.center().y),
+            Pos2::new(slot.left() + 28.0, slot.center().y).round(),
             Vec2::splat(15.0),
         ),
         if running { Icon::Stop } else { Icon::Play },
@@ -96,7 +96,7 @@ pub fn play_button(ui: &mut Ui, skin: &Skin, running: bool) -> Response {
         1.6,
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 46.0, rect.center().y),
+        Pos2::new(slot.left() + 46.0, slot.center().y).round(),
         Align2::LEFT_CENTER,
         if running { "Остановить" } else { "Играть" },
         theme::display(15.0),

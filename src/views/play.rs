@@ -28,7 +28,7 @@ impl Launcher {
         let java = crate::java::fitting_cached(required, spec.loader).or_else(|| self.shared.java());
         let java_ok = java
             .as_ref()
-            .map(|j| crate::loader::java_fits(j.major, required, spec.loader))
+            .map(|j| crate::java::usable_bits(j) && crate::loader::java_fits(j.major, required, spec.loader))
             .unwrap_or(false);
         let mods_count = self.mods_cache.len();
         let build_count = self.build.len();
@@ -37,6 +37,21 @@ impl Launcher {
         let mc_stage = self.shared.mc_stage();
         let java_busy = self.java_task.as_ref().map(|t| !t.finished).unwrap_or(false);
         let java_task = self.java_task.as_ref().map(|t| (t.major, t.frac()));
+        let mod_view = self.mod_task.as_ref().filter(|t| !t.finished).map(|t| {
+            (
+                t.title.clone(),
+                t.done,
+                t.total,
+                t.frac(),
+                t.last_file.clone(),
+            )
+        });
+        let incomplete_warn = self
+            .pack_incomplete
+            .as_ref()
+            .filter(|(pid, _, _)| pid == &self.cfg.active_profile)
+            .map(|(_, title, warn)| (title.clone(), warn.clone()));
+        let last_crash = self.shared.last_crash();
         let total = ui.available_width();
         // 274 right column + 18 gap + 18 right gutter (lines up with the header).
         let left_w = (total - 310.0).max(360.0);
@@ -53,6 +68,10 @@ impl Launcher {
         let mut switch_profile_id: Option<String> = None;
         let mut open_game = false;
         let mut download_java = false;
+        let mut retry_incomplete = false;
+        let mut repair_version = false;
+        let mut open_crash_log: Option<std::path::PathBuf> = None;
+        let mut dismiss_crash = false;
 
         let all_profiles = crate::profiles::load_profiles();
         let active_profile = crate::profiles::get_active_profile(&self.cfg);
@@ -236,6 +255,7 @@ impl Launcher {
                             ui.add_space(6.0);
 
                             ui.vertical(|ui| {
+                                ui.set_max_width((left_w - 220.0).max(160.0));
                                 ui.horizontal(|ui| {
                                     let kind_badge = match active_profile.kind {
                                         crate::profiles::ProfileKind::Default => "ОСНОВНАЯ",
@@ -244,21 +264,27 @@ impl Launcher {
                                     };
                                     widgets::badge(ui, skin, kind_badge, false);
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(&active_profile.name)
-                                            .font(theme::display(16.0))
-                                            .color(skin.ink()),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&active_profile.name)
+                                                .font(theme::display(16.0))
+                                                .color(skin.ink()),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                                 let mod_count = crate::profiles::list_profile_mods(&self.cfg, &active_profile.id).len();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {} модов",
-                                        active_profile.spec().title(),
-                                        mod_count
-                                    ))
-                                    .font(theme::mono(10.0))
-                                    .color(skin.faint()),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · {} модов",
+                                            active_profile.spec().title(),
+                                            mod_count
+                                        ))
+                                        .font(theme::mono(10.0))
+                                        .color(skin.faint()),
+                                    )
+                                    .truncate(),
                                 );
                             });
 
@@ -360,6 +386,120 @@ impl Launcher {
                         }
                     }
 
+                    if let Some((title, done, total_files, frac, last_file)) = &mod_view {
+                        ui.add_space(12.0);
+                        let frame = egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                            .stroke(Stroke::new(1.0, skin.line()))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(14, 10));
+                        let speed = self.speed_label();
+                        frame.show(ui, |ui| {
+                            ui.set_width(left_w - 30.0);
+                            ui.horizontal(|ui| {
+                                let count_txt = if *total_files > 0 {
+                                    format!("Сборка · {} ({done}/{total_files})", truncate(title, 26))
+                                } else {
+                                    format!("Сборка · {}", truncate(title, 32))
+                                };
+                                widgets::lead_text(
+                                    ui,
+                                    170.0,
+                                    RichText::new(count_txt).font(theme::body(12.5)).color(skin.dim()),
+                                    false,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::button_sized(ui, skin, "Отменить", Btn::Ghost, true, 24.0, 10.5, 9.5).clicked() {
+                                        self.cancel_active_downloads();
+                                    }
+                                    let pct = if *frac > 0.001 {
+                                        format!("{}%", (frac * 100.0).round() as u32)
+                                    } else {
+                                        "…".to_string()
+                                    };
+                                    ui.label(RichText::new(pct).font(theme::mono(11.0)).color(skin.dim()));
+                                    if !speed.is_empty() {
+                                        ui.label(RichText::new(format!("{speed} ·")).font(theme::mono(11.0)).color(skin.ink()));
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            widgets::progress_bar(ui, skin, *frac);
+                            if !last_file.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("файл: {}", truncate(last_file, 46)))
+                                        .font(theme::mono(9.0))
+                                        .color(skin.faint()),
+                                );
+                            }
+                        });
+                    }
+
+                    if let Some((title, warn)) = &incomplete_warn {
+                        ui.add_space(12.0);
+                        let frame = egui::Frame::new()
+                            .fill(skin.red().gamma_multiply(0.08))
+                            .stroke(Stroke::new(1.0, skin.red().gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(14, 10));
+                        frame.show(ui, |ui| {
+                            ui.set_width(left_w - 30.0);
+                            ui.horizontal(|ui| {
+                                widgets::lead_text(
+                                    ui,
+                                    160.0,
+                                    RichText::new(format!("Модпак «{}» неполный: {}", truncate(title, 24), warn))
+                                        .font(theme::body(12.0))
+                                        .color(skin.red()),
+                                    true,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::button_sized(ui, skin, "Докачать", Btn::Outline, mod_view.is_none(), 26.0, 11.0, 10.0).clicked() {
+                                        retry_incomplete = true;
+                                    }
+                                });
+                            });
+                        });
+                    }
+
+                    if let Some(crash) = &last_crash {
+                        ui.add_space(12.0);
+                        let frame = egui::Frame::new()
+                            .fill(skin.red().gamma_multiply(0.08))
+                            .stroke(Stroke::new(1.0, skin.red().gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(14, 10));
+                        frame.show(ui, |ui| {
+                            ui.set_width(left_w - 30.0);
+                            ui.horizontal(|ui| {
+                                widgets::status_dot(ui, skin.red(), true);
+                                widgets::lead_text(
+                                    ui,
+                                    200.0,
+                                    RichText::new(&crash.title).font(theme::body(12.5)).color(skin.red()),
+                                    false,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::button_sized(ui, skin, "Скрыть", Btn::Ghost, true, 24.0, 10.5, 8.0).clicked() {
+                                        dismiss_crash = true;
+                                    }
+                                    if widgets::button_sized(ui, skin, "Открыть лог", Btn::Outline, true, 24.0, 10.5, 9.0).clicked() {
+                                        open_crash_log = Some(crash.log_path.clone());
+                                    }
+                                    if crash.can_repair
+                                        && widgets::button_sized(ui, skin, "Починить", Btn::Primary, self.install.as_ref().map(|t| t.finished).unwrap_or(true), 24.0, 10.5, 9.0).clicked()
+                                    {
+                                        repair_version = true;
+                                    }
+                                });
+                            });
+                            if !crash.hint.is_empty() {
+                                ui.add_space(3.0);
+                                ui.add(egui::Label::new(RichText::new(&crash.hint).font(theme::body(11.5)).color(skin.dim())).wrap());
+                            }
+                        });
+                    }
+
                     ui.add_space(14.0);
                     widgets::section_label(ui, skin, "ВЕРСИЯ ДЛЯ СБОРКИ");
                     ui.add_space(4.0);
@@ -369,13 +509,16 @@ impl Launcher {
                             if selected_installed.is_some() { skin.ink() } else { skin.faint() },
                             selected_installed.is_some(),
                         );
-                        ui.label(
+                        widgets::lead_text(
+                            ui,
+                            105.0,
                             RichText::new(match &selected_installed {
                                 Some(v) => format!("{} · установлена ({})", spec.title(), v.id),
                                 None => format!("{} — скачается сама при «Играть»", spec.title()),
                             })
                             .font(theme::body(12.0))
                             .color(skin.dim()),
+                            false,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::button_sized(ui, skin, "Все версии", Btn::Ghost, true, 26.0, 11.5, 10.0).clicked() {
@@ -503,11 +646,21 @@ impl Launcher {
                             &format!("{build_count} в списке"),
                             build_count > 0,
                         );
+                        let eff_mem = crate::launch::effective_memory_mb(
+                            self.cfg.memory_mb,
+                            active_profile.recommended_ram_mb,
+                            crate::platform::total_ram_mb(),
+                        );
+                        let mem_label = if eff_mem != self.cfg.memory_mb {
+                            format!("{eff_mem} МБ (пак)")
+                        } else {
+                            format!("{eff_mem} МБ")
+                        };
                         status_row(
                             ui,
                             skin,
                             "Память",
-                            &format!("{} МБ", self.cfg.memory_mb),
+                            &mem_label,
                             true,
                         );
                         ui.add_space(8.0);
@@ -558,7 +711,7 @@ impl Launcher {
 
         ui.add_space(14.0);
         let lines = self.shared.game_log_tail(240);
-        let height = (ui.available_height() - 64.0).clamp(48.0, 220.0);
+        let height = 170.0;
             if console(
                 ui,
                 skin,
@@ -573,6 +726,21 @@ impl Launcher {
             }
         });
 
+        if retry_incomplete {
+            let ctx = ui.ctx().clone();
+            self.update_pack_build(&ctx, &active_profile);
+        }
+        if repair_version {
+            let ctx = ui.ctx().clone();
+            self.shared.set_last_crash(None);
+            self.start_install(&ctx, spec.clone(), false);
+        }
+        if let Some(p) = open_crash_log {
+            util::open_path(&p);
+        }
+        if dismiss_crash {
+            self.shared.set_last_crash(None);
+        }
         if download_java {
             self.start_java_download(ui.ctx(), required);
         }
@@ -584,6 +752,7 @@ impl Launcher {
         if let Some(target) = switch_profile_id {
             match crate::profiles::switch_profile(&mut self.cfg, &target) {
                 Ok(_) => {
+                    self.invalidate_profile_state();
                     self.toast("Сборка активирована");
                     self.touch_mods();
                 }

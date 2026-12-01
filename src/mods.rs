@@ -867,6 +867,8 @@ pub struct PackPlan {
     pub files: Vec<PackSource>,
     /// Folder names inside the archive copied over the build as-is.
     pub overrides: Vec<String>,
+    /// Recommended memory in MiB from CurseForge `minecraft.recommendedRam` (0 when omitted).
+    pub recommended_ram_mb: u32,
 }
 
 /// Reads `modrinth.index.json`. Server-only files are skipped.
@@ -918,6 +920,7 @@ pub fn mrpack_plan(text: &str) -> Result<PackPlan> {
         spec,
         files,
         overrides: vec!["overrides".into(), "client-overrides".into()],
+        recommended_ram_mb: 0,
     })
 }
 
@@ -938,6 +941,8 @@ pub fn cf_plan(text: &str) -> Result<PackPlan> {
         version: String,
         #[serde(default, rename = "modLoaders")]
         mod_loaders: Vec<ModLoader>,
+        #[serde(default, rename = "recommendedRam")]
+        recommended_ram: Option<u32>,
     }
     #[derive(Deserialize)]
     struct ModLoader {
@@ -981,6 +986,7 @@ pub fn cf_plan(text: &str) -> Result<PackPlan> {
         spec,
         files,
         overrides: vec![m.overrides.unwrap_or_else(|| "overrides".into())],
+        recommended_ram_mb: m.minecraft.recommended_ram.unwrap_or(0),
     })
 }
 
@@ -1039,7 +1045,9 @@ async fn install_modpack<F: FnMut(ModEvent) + Send>(
             .await??
         };
         let source = format!("{}:{}", hit.source, hit.id);
-        let profile = crate::profiles::upsert_modpack_profile(cfg, &hit.title, &source, &plan.spec, &pack.stamp())?;
+        let mut stamp = pack.stamp();
+        stamp.recommended_ram_mb = plan.recommended_ram_mb;
+        let profile = crate::profiles::upsert_modpack_profile(cfg, &hit.title, &source, &plan.spec, &stamp)?;
         on(ModEvent::PackMeta {
             profile_id: profile.id.clone(),
             spec: plan.spec.clone(),
@@ -1069,7 +1077,7 @@ async fn install_modpack<F: FnMut(ModEvent) + Send>(
                 crate::unpack::extract(&archive, jobs, Some(cancel.as_ref()), &std::sync::atomic::AtomicU64::new(0))
             })
         };
-        let fetched = fetch_pack_files(client, cfg, &root, files, cancel, on).await;
+        let fetched = fetch_pack_files_ex(client, cfg, &root, files, &overridden, cancel, on).await;
         let extracted = extracting.await?;
         let mut failed = fetched?;
         extracted.context("Файлы настроек пака не распаковались")?;
@@ -1131,30 +1139,84 @@ pub struct PackFile {
 
 impl PackFile {
     pub fn stamp(&self) -> crate::profiles::PackStamp {
-        crate::profiles::PackStamp { file: self.id.clone(), version: self.name.clone(), date: self.date.clone() }
+        crate::profiles::PackStamp {
+            file: self.id.clone(),
+            version: self.name.clone(),
+            date: self.date.clone(),
+            recommended_ram_mb: 0,
+        }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CfPackCandidate {
+    pub id: u64,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub file_date: String,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub is_server_pack: bool,
+    #[serde(default)]
+    pub release_type: u8,
+}
+
+fn looks_like_server_pack(c: &CfPackCandidate) -> bool {
+    if c.is_server_pack {
+        return true;
+    }
+    for s in [&c.file_name, &c.display_name] {
+        let low = s.to_ascii_lowercase();
+        if low.contains("server pack")
+            || low.contains("serverpack")
+            || low.contains("server-pack")
+            || low.contains("server_pack")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Picks the newest client modpack archive from a CurseForge file list: skips
+/// server packs and prefers Release (`1`) over Beta (`2`) over Alpha (`3`).
+pub fn select_cf_pack_file(files: Vec<CfPackCandidate>) -> Option<CfPackCandidate> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut client_files: Vec<CfPackCandidate> = files
+        .iter()
+        .filter(|f| !looks_like_server_pack(f))
+        .cloned()
+        .collect();
+    if client_files.is_empty() {
+        client_files = files;
+    }
+    let rank = |rt: u8| match rt {
+        1 => 0u8,
+        2 => 1u8,
+        3 => 2u8,
+        _ => 3u8,
+    };
+    client_files.into_iter().min_by(|a, b| {
+        rank(a.release_type)
+            .cmp(&rank(b.release_type))
+            .then_with(|| b.file_date.cmp(&a.file_date))
+    })
 }
 
 pub async fn latest_pack_file(client: &reqwest::Client, cfg: &Config, hit: &ModHit) -> Result<PackFile> {
     if hit.source == "curseforge" {
         #[derive(Deserialize)]
         struct Resp {
-            data: Vec<File>,
+            data: Vec<CfPackCandidate>,
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct File {
-            id: u64,
-            #[serde(default)]
-            display_name: String,
-            #[serde(default)]
-            file_name: String,
-            #[serde(default)]
-            file_date: String,
-            #[serde(default)]
-            download_url: Option<String>,
-        }
-        let url = format!("{}/mods/{}/files?pageSize=1", cf_base(cfg), hit.id);
+        let url = format!("{}/mods/{}/files?pageSize=15", cf_base(cfg), hit.id);
         let newest = client
             .get(url)
             .header("x-api-key", cfg.cf_api_key.trim())
@@ -1165,7 +1227,7 @@ pub async fn latest_pack_file(client: &reqwest::Client, cfg: &Config, hit: &ModH
             .json::<Resp>()
             .await
             .ok()
-            .and_then(|r| r.data.into_iter().next());
+            .and_then(|r| select_cf_pack_file(r.data));
         let Some(f) = newest else {
             // The search result still knows the main file.
             let (url, filename) = curse_file(client, cfg, hit, &Spec::new("", Loader::Vanilla, ""), KIND_MODPACK).await?;
@@ -1256,11 +1318,64 @@ pub fn profile_hit(profile: &crate::profiles::Profile) -> Option<ModHit> {
     })
 }
 
-/// Downloads every pack file into the build, 32 at a time. Files that
-/// already exist in another build (same name and size, SHA-1 when known)
-/// are hard-linked instead of downloaded — reinstalls and packs sharing
-/// popular mods finish almost instantly.
-/// Returns the names of files that could not be fetched.
+/// Maps a CurseForge project `classId` to the instance subdirectory.
+pub fn curse_class_subdir(class_id: u64, file_name: &str) -> &'static str {
+    match class_id {
+        6552 => "shaderpacks",
+        12 => "resourcepacks",
+        17 => "saves",
+        6 => "mods",
+        _ => {
+            if file_name.to_ascii_lowercase().ends_with(".zip") {
+                "resourcepacks"
+            } else {
+                "mods"
+            }
+        }
+    }
+}
+
+/// Fallback classifier for `.zip` packs when `classId` is unavailable: shaderpacks
+/// contain `shaders/` entries without `pack.mcmeta`.
+pub fn classify_zip_subdir(path: &Path) -> &'static str {
+    let Ok(f) = std::fs::File::open(path) else {
+        return "resourcepacks";
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::BufReader::new(f)) else {
+        return "resourcepacks";
+    };
+    let mut has_shaders = false;
+    let mut has_mcmeta = false;
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            let name = entry.name().replace('\\', "/").to_ascii_lowercase();
+            if name == "pack.mcmeta" || name.ends_with("/pack.mcmeta") {
+                has_mcmeta = true;
+            }
+            if name.starts_with("shaders/") || name.contains("/shaders/") {
+                has_shaders = true;
+            }
+        }
+    }
+    if has_shaders && !has_mcmeta {
+        "shaderpacks"
+    } else {
+        "resourcepacks"
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CurseFileMeta {
+    name: String,
+    size: u64,
+    url: Option<String>,
+    sub: Option<&'static str>,
+}
+
+/// Downloads every pack file into the build. Files that already exist in
+/// another build (same name and valid archive) are hard-linked instead of
+/// downloaded — reinstalls finish almost instantly.
+#[cfg(test)]
 async fn fetch_pack_files<F: FnMut(ModEvent) + Send>(
     client: &reqwest::Client,
     cfg: &Config,
@@ -1269,25 +1384,40 @@ async fn fetch_pack_files<F: FnMut(ModEvent) + Send>(
     cancel: &Arc<AtomicBool>,
     on: &mut F,
 ) -> Result<Vec<String>> {
+    let empty = std::collections::HashSet::new();
+    fetch_pack_files_ex(client, cfg, root, files, &empty, cancel, on).await
+}
+
+async fn fetch_pack_files_ex<F: FnMut(ModEvent) + Send>(
+    client: &reqwest::Client,
+    cfg: &Config,
+    root: &Path,
+    files: Vec<PackSource>,
+    overridden: &std::collections::HashSet<PathBuf>,
+    cancel: &Arc<AtomicBool>,
+    on: &mut F,
+) -> Result<Vec<String>> {
     let total = files.len() as u64;
+    let has_curse = files.iter().any(|f| matches!(f, PackSource::Curse { .. }));
     let local = {
         let (cfg, root) = (cfg.clone(), root.to_path_buf());
         Arc::new(tokio::task::spawn_blocking(move || LocalFiles::scan(&cfg, &root)).await.unwrap_or_default())
     };
-    let curse_names = Arc::new(curse_file_names(client, cfg, &files).await);
+    let curse_meta = Arc::new(curse_file_meta(client, cfg, &files).await);
+    let overridden = Arc::new(overridden.clone());
     // Biggest first: the 100+ МБ resource packs of a pack start while the
     // small mods keep the other slots busy, instead of crawling alone at
     // the end of the bar.
     let mut files = files;
     files.sort_by_cached_key(|f| std::cmp::Reverse(match f {
         PackSource::Direct { size, .. } => *size,
-        PackSource::Curse { file, .. } => curse_names.get(file).map(|(_, s)| *s).unwrap_or(0),
+        PackSource::Curse { file, .. } => curse_meta.get(file).map(|m| m.size).unwrap_or(0),
     }));
     let bytes_total: u64 = files
         .iter()
         .map(|f| match f {
             PackSource::Direct { size, .. } => *size,
-            PackSource::Curse { file, .. } => curse_names.get(file).map(|(_, s)| *s).unwrap_or(0),
+            PackSource::Curse { file, .. } => curse_meta.get(file).map(|m| m.size).unwrap_or(0),
         })
         .sum();
     // Received bytes of every pack file, live: the bar moves while a
@@ -1300,7 +1430,8 @@ async fn fetch_pack_files<F: FnMut(ModEvent) + Send>(
             on(ModEvent::Bytes { done: live.load(Ordering::Relaxed).min(bytes_total), total: bytes_total });
         }
     };
-    let sem = Arc::new(tokio::sync::Semaphore::new(32));
+    let conc = if has_curse { 16 } else { 32 };
+    let sem = Arc::new(tokio::sync::Semaphore::new(conc));
     let mut set = tokio::task::JoinSet::new();
     let mut done = 0u64;
     let mut failed: Vec<String> = Vec::new();
@@ -1327,10 +1458,11 @@ async fn fetch_pack_files<F: FnMut(ModEvent) + Send>(
         let client = client.clone();
         let root = root.to_path_buf();
         let cancel = cancel.clone();
-        let (local, curse_names, live) = (local.clone(), curse_names.clone(), live.clone());
+        let (local, curse_meta, overridden, live) =
+            (local.clone(), curse_meta.clone(), overridden.clone(), live.clone());
         set.spawn(async move {
             let _permit = permit;
-            fetch_pack_file(&client, &root, &file, &cancel, &local, &curse_names, &live).await
+            fetch_pack_file(&client, &root, &file, &cancel, &local, &curse_meta, &overridden, &live).await
         });
         while let Some(res) = set.try_join_next() {
             handle(res, &mut done, &mut failed, on);
@@ -1355,26 +1487,50 @@ async fn fetch_pack_files<F: FnMut(ModEvent) + Send>(
     Ok(failed)
 }
 
+fn existing_pack_file_ok(path: &Path, expected_size: u64, expected_sha1: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if expected_size > 0 && meta.len() != expected_size {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if (lower.ends_with(".jar") || lower.ends_with(".zip")) && !crate::minecraft::is_valid_zip_file(path) {
+        return false;
+    }
+    if !expected_sha1.is_empty() && file_sha1(path).as_deref() != Some(expected_sha1) {
+        return false;
+    }
+    true
+}
+
 /// One pack file → (shown name, ok).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_pack_file(
     client: &reqwest::Client,
     root: &Path,
     file: &PackSource,
     cancel: &Arc<AtomicBool>,
     local: &LocalFiles,
-    curse_names: &HashMap<u64, (String, u64)>,
+    curse_meta: &HashMap<u64, CurseFileMeta>,
+    overridden: &std::collections::HashSet<PathBuf>,
     live: &AtomicU64,
 ) -> (String, bool) {
     match file {
         PackSource::Direct { urls, path, size, sha1 } => {
             let name = path.rsplit('/').next().unwrap_or(path).to_string();
             let dest = root.join(path);
-            if std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false)
+            if overridden.contains(&dest)
+                || existing_pack_file_ok(&dest, *size, sha1)
                 || local.link(&name, *size, sha1, &dest)
             {
                 live.fetch_add(*size, Ordering::Relaxed);
                 return (name, true);
             }
+            let _ = std::fs::remove_file(&dest);
             for url in urls {
                 // Bytes count as they arrive; a retry starts from zero, so
                 // the counter follows `done` down as well as up.
@@ -1395,33 +1551,92 @@ async fn fetch_pack_file(
                     &mut report,
                 )
                 .await;
-                if res.is_ok() {
+                if res.is_ok() && existing_pack_file_ok(&dest, *size, sha1) {
                     // Exactly the file's size, whatever the server reported.
                     let real = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(*size);
                     live.fetch_add(real.saturating_sub(counted), Ordering::Relaxed);
                     live.fetch_sub(counted.saturating_sub(real), Ordering::Relaxed);
                     return (name, true);
                 }
+                let _ = std::fs::remove_file(&dest);
                 live.fetch_sub(counted, Ordering::Relaxed);
             }
             (name, false)
         }
         PackSource::Curse { project, file } => {
-            if let Some((name, size)) = curse_names.get(file) {
-                let sub = if name.to_lowercase().ends_with(".zip") { "resourcepacks" } else { "mods" };
-                let dest = root.join(sub).join(name);
-                if std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false)
-                    || local.link(name, *size, "", &dest)
+            if let Some(meta) = curse_meta.get(file) {
+                let known_sub = meta.sub.unwrap_or_else(|| {
+                    if meta.name.to_ascii_lowercase().ends_with(".zip") { "resourcepacks" } else { "mods" }
+                });
+                let dest = root.join(known_sub).join(&meta.name);
+                if overridden.contains(&dest)
+                    || existing_pack_file_ok(&dest, meta.size, "")
+                    || local.link(&meta.name, meta.size, "", &dest)
                 {
-                    live.fetch_add(*size, Ordering::Relaxed);
-                    return (name.clone(), true);
+                    live.fetch_add(meta.size, Ordering::Relaxed);
+                    return (meta.name.clone(), true);
                 }
+                let _ = std::fs::remove_file(&dest);
+
+                let mut urls: Vec<String> = Vec::new();
+                if let Some(direct) = meta.url.as_deref().filter(|u| !u.is_empty() && !u.contains(' ') && !u.contains("%20")) {
+                    urls.push(direct.to_string());
+                    if let Some(rest) = direct.strip_prefix("https://edge.forgecdn.net/") {
+                        urls.push(format!("https://mediafilez.forgecdn.net/{rest}"));
+                    }
+                }
+                let pub_url = cf_public_url(&project.to_string(), *file);
+                if !urls.contains(&pub_url) {
+                    urls.push(pub_url);
+                }
+
+                for attempt in 1..=3u64 {
+                    for url in &urls {
+                        let tmp = crate::minecraft::part_path(&dest);
+                        let _ = std::fs::remove_file(&tmp);
+                        match stream_valid_archive(client, url, &tmp, meta.size, cancel).await {
+                            Ok(()) => {
+                                let final_sub = if let Some(s) = meta.sub {
+                                    s
+                                } else if meta.name.to_ascii_lowercase().ends_with(".zip") {
+                                    classify_zip_subdir(&tmp)
+                                } else {
+                                    "mods"
+                                };
+                                let final_dest = root.join(final_sub).join(&meta.name);
+                                if overridden.contains(&final_dest) {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    live.fetch_add(meta.size, Ordering::Relaxed);
+                                    return (meta.name.clone(), true);
+                                }
+                                if let Some(parent) = final_dest.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::remove_file(&final_dest);
+                                if std::fs::rename(&tmp, &final_dest).is_ok() {
+                                    live.fetch_add(meta.size, Ordering::Relaxed);
+                                    return (meta.name.clone(), true);
+                                }
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                            Err(e) if e.to_string().contains("Отменено") => {
+                                return (meta.name.clone(), false);
+                            }
+                            Err(_) => {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+                    }
+                }
+                return (meta.name.clone(), false);
             }
+
             for attempt in 1..=3u64 {
-                match curse_public_file(client, root, *project, *file, cancel).await {
+                match curse_public_file(client, root, *project, *file, overridden, cancel).await {
                     Ok(name) => {
-                        let size = curse_names.get(file).map(|(_, s)| *s).unwrap_or(0);
-                        live.fetch_add(size, Ordering::Relaxed);
                         return (name, true);
                     }
                     Err(e) if e.to_string().contains("Отменено") || attempt == 3 => break,
@@ -1433,13 +1648,57 @@ async fn fetch_pack_file(
     }
 }
 
-/// Fetches a CurseForge file through the public redirect; the final CDN
-/// URL carries the real file name. Jars go to mods/, zips to resourcepacks/.
+async fn stream_valid_archive(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    expected_size: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+    let resp = client.get(url).send().await?.error_for_status()?;
+    if let Some(parent) = tmp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(tmp)?);
+    let mut stream = resp.bytes_stream();
+    let mut got = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(tmp);
+                return Err(e.into());
+            }
+        };
+        got += chunk.len() as u64;
+        crate::net::count(chunk.len());
+        out.write_all(&chunk)?;
+        if cancel.load(Ordering::Relaxed) {
+            drop(out);
+            let _ = std::fs::remove_file(tmp);
+            bail!("Отменено");
+        }
+    }
+    out.flush()?;
+    drop(out);
+    if !crate::minecraft::is_valid_zip_file(tmp) || (expected_size > 0 && got != expected_size) {
+        let _ = std::fs::remove_file(tmp);
+        bail!("Файл повреждён или скачался не полностью");
+    }
+    Ok(())
+}
+
+/// Fetches a CurseForge file through the public redirect when batch metadata
+/// was unavailable; routes `.zip` shaders vs resourcepacks by inspecting contents.
 async fn curse_public_file(
     client: &reqwest::Client,
     root: &Path,
     project: u64,
     file: u64,
+    overridden: &std::collections::HashSet<PathBuf>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
     use futures_util::StreamExt;
@@ -1457,17 +1716,16 @@ async fn curse_public_file(
         .map(|n| sanitize(&n))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("cf-{file}.jar"));
-    let sub = if name.to_lowercase().ends_with(".zip") {
-        "resourcepacks"
-    } else {
-        "mods"
-    };
-    let dest = root.join(sub).join(&name);
-    if std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
-        return Ok(name);
+    let is_zip = name.to_ascii_lowercase().ends_with(".zip");
+    if !is_zip {
+        let dest = root.join("mods").join(&name);
+        if overridden.contains(&dest) || existing_pack_file_ok(&dest, 0, "") {
+            return Ok(name);
+        }
     }
-    std::fs::create_dir_all(root.join(sub))?;
-    let tmp = crate::minecraft::part_path(&dest);
+    let stage_dir = root.join("mods");
+    std::fs::create_dir_all(&stage_dir)?;
+    let tmp = crate::minecraft::part_path(&stage_dir.join(&name));
     {
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         let mut stream = resp.bytes_stream();
@@ -1490,6 +1748,18 @@ async fn curse_public_file(
         }
         out.flush()?;
     }
+    if !crate::minecraft::is_valid_zip_file(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("Скачан повреждённый файл");
+    }
+    let sub = if is_zip { classify_zip_subdir(&tmp) } else { "mods" };
+    let dest = root.join(sub).join(&name);
+    if overridden.contains(&dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(name);
+    }
+    std::fs::create_dir_all(root.join(sub))?;
+    let _ = std::fs::remove_file(&dest);
     std::fs::rename(&tmp, &dest)?;
     Ok(name)
 }
@@ -1536,6 +1806,10 @@ impl LocalFiles {
             if std::fs::metadata(src).map(|m| m.len()).ok() != Some(size) {
                 continue;
             }
+            let low = src.to_string_lossy().to_ascii_lowercase();
+            if (low.ends_with(".jar") || low.ends_with(".zip")) && !crate::minecraft::is_valid_zip_file(src) {
+                continue;
+            }
             if !sha1.is_empty() && file_sha1(src).as_deref() != Some(sha1) {
                 continue;
             }
@@ -1566,12 +1840,16 @@ fn file_sha1(path: &Path) -> Option<String> {
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// CurseForge file id → (file name, size) in one batch request per 500
-/// files: lets a reinstall skip present files without touching the CDN.
-/// Empty when the API does not answer — files then resolve one by one.
-async fn curse_file_names(client: &reqwest::Client, cfg: &Config, files: &[PackSource]) -> HashMap<u64, (String, u64)> {
+/// CurseForge file id → metadata (name, size, direct CDN url, folder by `classId`)
+/// in batch requests per 200 items: lets a reinstall skip present files and
+/// puts shaders in `shaderpacks/` instead of `resourcepacks/`.
+async fn curse_file_meta(
+    client: &reqwest::Client,
+    cfg: &Config,
+    files: &[PackSource],
+) -> HashMap<u64, CurseFileMeta> {
     #[derive(Deserialize)]
-    struct Resp {
+    struct FilesResp {
         data: Vec<F>,
     }
     #[derive(Deserialize)]
@@ -1579,9 +1857,24 @@ async fn curse_file_names(client: &reqwest::Client, cfg: &Config, files: &[PackS
     struct F {
         id: u64,
         #[serde(default)]
+        mod_id: u64,
+        #[serde(default)]
         file_name: String,
         #[serde(default)]
         file_length: u64,
+        #[serde(default)]
+        download_url: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ModsResp {
+        data: Vec<M>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct M {
+        id: u64,
+        #[serde(default)]
+        class_id: Option<u64>,
     }
     let ids: Vec<u64> = files
         .iter()
@@ -1590,8 +1883,8 @@ async fn curse_file_names(client: &reqwest::Client, cfg: &Config, files: &[PackS
             _ => None,
         })
         .collect();
-    let mut out = HashMap::new();
-    for chunk in ids.chunks(500) {
+    let mut raw: Vec<F> = Vec::new();
+    for chunk in ids.chunks(200) {
         let resp = client
             .post(format!("{}/mods/files", cf_base(cfg)))
             .header("x-api-key", cfg.cf_api_key.trim())
@@ -1600,13 +1893,45 @@ async fn curse_file_names(client: &reqwest::Client, cfg: &Config, files: &[PackS
             .send()
             .await;
         let Ok(resp) = resp.and_then(|r| r.error_for_status()) else { break };
-        let Ok(body) = resp.json::<Resp>().await else { break };
-        for f in body.data {
-            let name = sanitize(&f.file_name);
-            if !name.is_empty() {
-                out.insert(f.id, (name, f.file_length));
+        let Ok(body) = resp.json::<FilesResp>().await else { break };
+        raw.extend(body.data);
+    }
+    let mut mod_ids: Vec<u64> = raw.iter().map(|f| f.mod_id).filter(|id| *id > 0).collect();
+    mod_ids.sort_unstable();
+    mod_ids.dedup();
+    let mut classes: HashMap<u64, u64> = HashMap::new();
+    for chunk in mod_ids.chunks(200) {
+        let resp = client
+            .post(format!("{}/mods", cf_base(cfg)))
+            .header("x-api-key", cfg.cf_api_key.trim())
+            .json(&serde_json::json!({ "modIds": chunk }))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await;
+        let Ok(resp) = resp.and_then(|r| r.error_for_status()) else { break };
+        let Ok(body) = resp.json::<ModsResp>().await else { break };
+        for m in body.data {
+            if let Some(cid) = m.class_id {
+                classes.insert(m.id, cid);
             }
         }
+    }
+    let mut out = HashMap::new();
+    for f in raw {
+        let name = sanitize(&f.file_name);
+        if name.is_empty() {
+            continue;
+        }
+        let sub = classes.get(&f.mod_id).map(|cid| curse_class_subdir(*cid, &name));
+        out.insert(
+            f.id,
+            CurseFileMeta {
+                name,
+                size: f.file_length,
+                url: f.download_url,
+                sub,
+            },
+        );
     }
     out
 }
@@ -2362,6 +2687,7 @@ mod tests {
             pack_version: String::new(),
             pack_date: String::new(),
             custom_dir: String::new(),
+            recommended_ram_mb: 0,
         };
         let hit = profile_hit(&p).unwrap();
         assert_eq!((hit.source.as_str(), hit.id.as_str(), hit.kind.as_str()), ("modrinth", "Jkb29YJU", KIND_MODPACK));
@@ -2590,6 +2916,134 @@ mod tests {
             );
             println!("downloaded {:.1} MB", (crate::net::bytes_total() - b0) as f64 / 1048576.0);
             assert!(failed.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn cf_pack_file_selector_skips_server_packs_and_prefers_release() {
+        let c = |id: u64, name: &str, fname: &str, rel: u8, date: &str, srv: bool| CfPackCandidate {
+            id,
+            display_name: name.into(),
+            file_name: fname.into(),
+            file_date: date.into(),
+            download_url: None,
+            is_server_pack: srv,
+            release_type: rel,
+        };
+        let list = vec![
+            c(1, "Pack Server 1.2", "pack-server.zip", 1, "2026-05-01T00:00:00Z", true),
+            c(2, "Pack 1.3-alpha", "pack-alpha.zip", 3, "2026-05-03T00:00:00Z", false),
+            c(3, "Pack 1.2", "pack-rel.zip", 1, "2026-05-02T00:00:00Z", false),
+        ];
+        let picked = select_cf_pack_file(list).unwrap();
+        assert_eq!(picked.id, 3);
+
+        assert!(select_cf_pack_file(Vec::new()).is_none());
+        let only_srv = vec![c(9, "Server Pack", "srv.zip", 1, "2026-05-01T00:00:00Z", false)];
+        assert_eq!(select_cf_pack_file(only_srv).unwrap().id, 9);
+    }
+
+    #[test]
+    fn cf_class_id_and_zip_inspection_route_shaders_to_shaderpacks() {
+        use std::io::Write;
+        assert_eq!(curse_class_subdir(6552, "Complimentary.zip"), "shaderpacks");
+        assert_eq!(curse_class_subdir(12, "FreshMoves.zip"), "resourcepacks");
+        assert_eq!(curse_class_subdir(6, "sodium.jar"), "mods");
+
+        let dir = std::env::temp_dir().join(format!("sad-zipcls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shader = dir.join("Complimentary.zip");
+        {
+            let f = std::fs::File::create(&shader).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("shaders/gbuffers_terrain.vsh", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"void main() {}").unwrap();
+            z.finish().unwrap();
+        }
+        let rp = dir.join("FreshMoves.zip");
+        {
+            let f = std::fs::File::create(&rp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"{}").unwrap();
+            z.finish().unwrap();
+        }
+
+        assert_eq!(classify_zip_subdir(&shader), "shaderpacks");
+        assert_eq!(classify_zip_subdir(&rp), "resourcepacks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real CurseForge Dontcry (Official) download + integrity check into temp dir.
+    /// `cargo test live_cf_dontcry_pack_integrity -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_cf_dontcry_pack_integrity() {
+        crate::net::rt().block_on(async {
+            let client = crate::net::client();
+            let dir = std::env::temp_dir().join(format!("sad-dontcry-e2e-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let root = dir.join("instance");
+            std::fs::create_dir_all(root.join("mods")).unwrap();
+            let mut cfg = Config::default();
+            cfg.game_dir = dir.join("empty_game").display().to_string();
+
+            let hit = ModHit {
+                source: "curseforge".into(),
+                id: "1582600".into(),
+                slug: "dontcry-official".into(),
+                title: "Dontcry (Official)".into(),
+                kind: KIND_MODPACK.into(),
+                ..Default::default()
+            };
+            let pack = latest_pack_file(&client, &cfg, &hit).await.unwrap();
+            let archive = dir.join("dontcry.zip");
+            let cancel = Arc::new(AtomicBool::new(false));
+            crate::minecraft::download_file_progress(&client, &pack.url, &archive, Some(cancel.as_ref()), &mut |_, _| {})
+                .await
+                .unwrap();
+
+            let text = crate::unpack::read_text(&archive, "manifest.json").unwrap();
+            let plan = cf_plan(&text).unwrap();
+            println!(
+                "Dontcry plan: mc={} loader={:?} {} ram={}MB files={}",
+                plan.spec.mc, plan.spec.loader, plan.spec.version, plan.recommended_ram_mb, plan.files.len()
+            );
+            assert!(plan.recommended_ram_mb >= 6144, "recommended ram was {}", plan.recommended_ram_mb);
+
+            let jobs = crate::unpack::prefixed_jobs(&archive, &plan.overrides, &root).unwrap();
+            let overridden: std::collections::HashSet<PathBuf> = jobs.iter().map(|j| j.target.clone()).collect();
+            let ex = tokio::task::spawn_blocking({
+                let archive = archive.clone();
+                move || crate::unpack::extract(&archive, jobs, None, &std::sync::atomic::AtomicU64::new(0))
+            });
+            let failed = fetch_pack_files_ex(&client, &cfg, &root, plan.files, &overridden, &cancel, &mut |_| {})
+                .await
+                .unwrap();
+            ex.await.unwrap().unwrap();
+            assert!(failed.is_empty(), "failed files: {failed:?}");
+
+            let mut jar_count = 0usize;
+            for entry in std::fs::read_dir(root.join("mods")).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("jar") {
+                    assert!(crate::minecraft::is_valid_zip_file(&p), "corrupt mod jar: {}", p.display());
+                    jar_count += 1;
+                }
+            }
+            let shader_count = std::fs::read_dir(root.join("shaderpacks"))
+                .map(|d| d.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zip") && crate::minecraft::is_valid_zip_file(&e.path())).count())
+                .unwrap_or(0);
+            let rp_count = std::fs::read_dir(root.join("resourcepacks"))
+                .map(|d| d.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zip") && crate::minecraft::is_valid_zip_file(&e.path())).count())
+                .unwrap_or(0);
+            println!("Verified valid zips: mods={jar_count}, shaderpacks={shader_count}, resourcepacks={rp_count}");
+            assert!(jar_count >= 70, "expected >=70 mods, got {jar_count}");
+            assert!(shader_count >= 5, "expected >=5 shaderpacks (CF + overrides), got {shader_count}");
+            assert!(rp_count >= 3, "expected >=3 resourcepacks, got {rp_count}");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

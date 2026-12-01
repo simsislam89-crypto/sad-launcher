@@ -417,21 +417,85 @@ fn rule_matches(rule: &Rule) -> bool {
     true
 }
 
+/// Fast O(1) structural check for `.jar`/`.zip`/`.mrpack` files: rejects
+/// empty files, truncated streams and HTML error pages saved with HTTP 200.
+pub fn is_valid_zip_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 22 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+}
+
+/// Full ZIP central-directory check for critical downloaded archives.
+#[allow(dead_code)]
+pub fn is_valid_zip_archive(path: &Path) -> bool {
+    if !is_valid_zip_file(path) {
+        return false;
+    }
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    zip::ZipArchive::new(std::io::BufReader::new(f)).is_ok()
+}
+
+fn expects_zip_magic(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "jar" | "zip" | "mrpack")
+}
+
+/// Parses Maven coordinates `group:artifact:version[:classifier][@ext]` into a relative path.
 pub fn maven_path(name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split(':').collect();
+    let (coord, ext) = name.split_once('@').unwrap_or((name, "jar"));
+    let ext = if ext.trim().is_empty() { "jar" } else { ext.trim() };
+    let parts: Vec<&str> = coord.split(':').collect();
     if parts.len() < 3 {
         return None;
     }
     let (group, artifact, version) = (parts[0], parts[1], parts[2]);
-    let classifier = parts.get(3).map(|c| format!("-{c}")).unwrap_or_default();
+    if group.is_empty() || artifact.is_empty() || version.is_empty() {
+        return None;
+    }
+    let classifier = parts
+        .get(3)
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("-{c}"))
+        .unwrap_or_default();
     Some(format!(
-        "{}/{}/{}/{}-{}{}.jar",
+        "{}/{}/{}/{}-{}{}.{}",
         group.replace('.', "/"),
         artifact,
         version,
         artifact,
         version,
-        classifier
+        classifier,
+        ext
+    ))
+}
+
+/// Identity key `(group, artifact, classifier)` without version/extension for
+/// deduplicating loader vs vanilla libraries (loader wins on version conflicts).
+pub fn maven_coord_key(name: &str) -> Option<(String, String, String)> {
+    let (coord, _) = name.split_once('@').unwrap_or((name, "jar"));
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() < 3 || parts[0].is_empty() || parts[1].is_empty() {
+        return None;
+    }
+    Some((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts.get(3).copied().unwrap_or("").to_string(),
     ))
 }
 
@@ -598,7 +662,8 @@ async fn install_vanilla<F: FnMut(InstallEvent) + Send>(
 
     if let Some(dl) = version.downloads.as_ref().and_then(|d| d.client.as_ref()) {
         let jar = version_dir.join(format!("{mc}.jar"));
-        if !jar.exists() {
+        if !is_valid_zip_file(&jar) {
+            let _ = std::fs::remove_file(&jar);
             let dl_label = if is_base {
                 format!("Базовый клиент {mc}")
             } else {
@@ -797,20 +862,25 @@ pub fn installer_path(name: &str) -> PathBuf {
     config::data_dir().join("meta").join("forge").join(name)
 }
 
-/// Downloads the first installer URL that answers; cached between runs.
+/// Downloads the first installer URL that answers with a valid jar; cached between runs.
 async fn fetch_installer(
     client: &reqwest::Client,
     name: &str,
     urls: &[String],
 ) -> Result<PathBuf> {
     let dest = installer_path(name);
-    if std::fs::metadata(&dest).map(|m| m.len() > 1000).unwrap_or(false) {
+    if is_valid_zip_file(&dest) && std::fs::metadata(&dest).map(|m| m.len() > 1000).unwrap_or(false) {
         return Ok(dest);
     }
+    let _ = std::fs::remove_file(&dest);
     let mut last = None;
     for url in urls {
         match download_file(client, url, &dest, None).await {
-            Ok(()) => return Ok(dest),
+            Ok(()) if is_valid_zip_file(&dest) => return Ok(dest),
+            Ok(()) => {
+                let _ = std::fs::remove_file(&dest);
+                last = Some(anyhow!("Установщик {name} скачался повреждённым"));
+            }
             Err(e) => last = Some(e),
         }
     }
@@ -862,6 +932,18 @@ fn version_dirs(game: &Path) -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
+async fn ensure_version_libs<F: FnMut(InstallEvent) + Send>(
+    client: &reqwest::Client,
+    game: &Path,
+    id: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    on: &mut F,
+) -> Result<()> {
+    let text = std::fs::read_to_string(game.join("versions").join(id).join(format!("{id}.json")))?;
+    let version: VersionJson = serde_json::from_str(&text).context("Профиль загрузчика не читается")?;
+    install_libraries(client, game, &version, id, cancel, on).await
+}
+
 /// Installs the Forge client by driving the official installer headless
 /// (`--installClient`). Legacy installers (≤ 1.12.2) are unpacked by hand.
 async fn install_forge<F: FnMut(InstallEvent) + Send>(
@@ -878,17 +960,33 @@ async fn install_forge<F: FnMut(InstallEvent) + Send>(
     } else {
         version.to_string()
     };
-    if let Some(id) = find_installed_id(game, Loader::Forge, mc, &build) {
-        on(InstallEvent::Stage(format!("Forge {build} уже установлен")));
-        return Ok((id, build));
-    }
     let expected = format!("{mc}-forge-{build}");
-    if game.join("versions").join(&expected).join(format!("{expected}.json")).exists() {
-        return Ok((expected, build));
+    let existing = find_installed_id(game, Loader::Forge, mc, &build).or_else(|| {
+        game.join("versions")
+            .join(&expected)
+            .join(format!("{expected}.json"))
+            .exists()
+            .then(|| expected.clone())
+    });
+    if let Some(id) = existing {
+        if crate::launch::version_ready(game, &id) {
+            on(InstallEvent::Stage(format!("Forge {build} уже установлен")));
+            return Ok((id, build));
+        }
+        on(InstallEvent::Stage(format!("Докачиваю файлы Forge {build}")));
+        let _ = ensure_version_libs(client, game, &id, cancel, on).await;
+        if crate::launch::version_ready(game, &id) {
+            return Ok((id, build));
+        }
+        // Broken/incomplete Forge processor outputs — remove json and rerun installer cleanly.
+        let _ = std::fs::remove_file(game.join("versions").join(&id).join(format!("{id}.json")));
     }
     on(InstallEvent::Stage(format!("Установщик Forge {mc}-{build}")));
     let installer = forge_installer(client, mc, &build).await?;
     let id = run_installer(client, game, &installer, java, &["--installClient"], &expected, cancel, on).await?;
+    if !crate::launch::version_ready(game, &id) {
+        ensure_version_libs(client, game, &id, cancel, on).await?;
+    }
     Ok((id, build))
 }
 
@@ -910,8 +1008,16 @@ async fn install_neoforge<F: FnMut(InstallEvent) + Send>(
         version.to_string()
     };
     if let Some(id) = find_installed_id(game, Loader::NeoForge, mc, &v) {
-        on(InstallEvent::Stage(format!("NeoForge {v} уже установлен")));
-        return Ok((id, v));
+        if crate::launch::version_ready(game, &id) {
+            on(InstallEvent::Stage(format!("NeoForge {v} уже установлен")));
+            return Ok((id, v));
+        }
+        on(InstallEvent::Stage(format!("Докачиваю файлы NeoForge {v}")));
+        let _ = ensure_version_libs(client, game, &id, cancel, on).await;
+        if crate::launch::version_ready(game, &id) {
+            return Ok((id, v));
+        }
+        let _ = std::fs::remove_file(game.join("versions").join(&id).join(format!("{id}.json")));
     }
     let (name, url, expected) = if legacy {
         (
@@ -939,6 +1045,9 @@ async fn install_neoforge<F: FnMut(InstallEvent) + Send>(
         on,
     )
     .await?;
+    if !crate::launch::version_ready(game, &id) {
+        ensure_version_libs(client, game, &id, cancel, on).await?;
+    }
     Ok((id, v))
 }
 
@@ -1084,9 +1193,10 @@ fn installer_library_jobs(game: &Path, installer: &Path) -> Result<Vec<(String, 
             continue;
         }
         let dest = game.join("libraries").join(path);
-        if dest.exists() || !seen.insert(dest.clone()) {
+        if is_valid_zip_file(&dest) || !seen.insert(dest.clone()) {
             continue;
         }
+        let _ = std::fs::remove_file(&dest);
         jobs.push((art.url.clone(), dest));
     }
     Ok(jobs)
@@ -1337,28 +1447,39 @@ async fn install_libraries<F: FnMut(InstallEvent) + Send>(
     let natives_dir = game.join("versions").join(id).join("natives");
     std::fs::create_dir_all(&natives_dir)?;
 
-    // Collect every missing file first, then fetch them in parallel.
-    let mut jobs: Vec<(String, PathBuf)> = Vec::new();
+    // Collect every missing or corrupt library file first, then fetch in parallel.
+    let mut jobs: Vec<(Vec<String>, PathBuf, String)> = Vec::new();
     let mut natives: Vec<(PathBuf, Option<Extract>)> = Vec::new();
+    let mut seen_dest = std::collections::HashSet::new();
     for lib in version.libraries.iter().filter(|l| rules_allow(&l.rules)) {
         let artifact = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
-        let rel = artifact
-            .and_then(|a| a.path.clone())
-            .or_else(|| maven_path(&lib.name));
-        if let Some(path) = rel {
-            let dest = game.join("libraries").join(&path);
-            if !dest.exists() {
-                let url = artifact
-                    .map(|a| a.url.clone())
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| {
-                        lib.url
-                            .as_ref()
-                            .filter(|b| !b.is_empty())
-                            .map(|base| format!("{}/{}", base.trim_end_matches('/'), path))
-                    })
-                    .unwrap_or_else(|| format!("{LIBRARIES}/{path}"));
-                jobs.push((url, dest));
+        // Skip jars generated locally by the Forge/NeoForge installer (`downloads.artifact.url == ""`),
+        // unless `downloads` itself is absent (Fabric/Quilt/legacy Forge Maven artifacts).
+        let installer_local = artifact.map(|a| a.url.is_empty()).unwrap_or(false)
+            && lib.url.as_deref().map(str::is_empty).unwrap_or(true);
+        if !installer_local {
+            let rel = artifact
+                .and_then(|a| a.path.clone())
+                .or_else(|| maven_path(&lib.name));
+            if let Some(path) = rel {
+                let dest = game.join("libraries").join(&path);
+                if seen_dest.insert(dest.clone()) && !is_valid_zip_file(&dest) {
+                    let _ = std::fs::remove_file(&dest);
+                    let mut urls = Vec::new();
+                    if let Some(u) = artifact.map(|a| a.url.trim()).filter(|u| !u.is_empty()) {
+                        urls.push(u.to_string());
+                    } else if let Some(base) = lib.url.as_ref().map(|b| b.trim()).filter(|b| !b.is_empty()) {
+                        urls.push(format!("{}/{}", base.trim_end_matches('/'), path));
+                    } else if lib.downloads.is_some() {
+                        urls.push(format!("{LIBRARIES}/{path}"));
+                    } else {
+                        // Legacy/loader Maven coords without explicit URL: try Mojang, Forge, Maven Central.
+                        urls.push(format!("{LIBRARIES}/{path}"));
+                        urls.push(format!("https://maven.minecraftforge.net/{path}"));
+                        urls.push(format!("https://repo1.maven.org/maven2/{path}"));
+                    }
+                    jobs.push((urls, dest, lib.name.clone()));
+                }
             }
         }
         if let Some(template) = lib.natives.as_ref().and_then(|n| n.get(crate::platform::MOJANG_OS)) {
@@ -1376,12 +1497,13 @@ async fn install_libraries<F: FnMut(InstallEvent) + Send>(
                 .unwrap_or_default();
             if !path.is_empty() {
                 let dest = game.join("libraries").join(&path);
-                if !dest.exists() {
+                if seen_dest.insert(dest.clone()) && !is_valid_zip_file(&dest) {
+                    let _ = std::fs::remove_file(&dest);
                     let url = art
                         .map(|a| a.url)
                         .filter(|u| !u.is_empty())
                         .unwrap_or_else(|| format!("{LIBRARIES}/{path}"));
-                    jobs.push((url, dest.clone()));
+                    jobs.push((vec![url], dest.clone(), format!("{}:{key}", lib.name)));
                 }
                 natives.push((dest, lib.extract.clone()));
             }
@@ -1393,32 +1515,56 @@ async fn install_libraries<F: FnMut(InstallEvent) + Send>(
         on(InstallEvent::Stage(format!("Библиотеки · {total}")));
         let sem = Arc::new(Semaphore::new(32));
         let mut set = tokio::task::JoinSet::new();
-        for (url, dest) in jobs {
+        for (urls, dest, label) in jobs {
             if cancel.load(Ordering::Relaxed) {
+                set.abort_all();
                 bail!("Отменено");
             }
             let client = client.clone();
             let permit = sem.clone().acquire_owned().await?;
             set.spawn(async move {
                 let _permit = permit;
-                // Some loader profiles list jars their installer generates
-                // locally; a 404 there is expected, not fatal.
-                let _ = download_file(&client, &url, &dest, None).await;
+                let mut last_err = None;
+                for url in urls {
+                    match download_file(&client, &url, &dest, None).await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(format!(
+                    "{label}: {}",
+                    last_err.map(|e| e.to_string()).unwrap_or_else(|| "ошибка загрузки".into())
+                ))
             });
         }
         let mut done = 0u64;
-        while set.join_next().await.is_some() {
+        let mut failed: Vec<String> = Vec::new();
+        while let Some(res) = set.join_next().await {
             done += 1;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => failed.push(e),
+                Err(_) => failed.push("поток загрузки прервался".into()),
+            }
             on(InstallEvent::Progress {
                 done,
                 total,
                 label: format!("Библиотеки · {done}/{total}"),
             });
         }
+        if !failed.is_empty() {
+            let shown: Vec<&str> = failed.iter().take(3).map(|s| s.as_str()).collect();
+            bail!(
+                "Не скачались библиотеки ({}): {}",
+                failed.len(),
+                shown.join("; ")
+            );
+        }
     }
     for (jar, extract) in natives {
         if jar.exists() {
-            let _ = extract_natives(&jar, &natives_dir, extract.as_ref());
+            extract_natives(&jar, &natives_dir, extract.as_ref())
+                .with_context(|| format!("Не удалось распаковать нативы {}", jar.display()))?;
         }
     }
     Ok(())
@@ -1558,7 +1704,10 @@ fn asset_plan(objects: &[AssetObject], objects_dir: &Path) -> Vec<AssetJob> {
         .filter_map(|o| {
             let sub = &o.hash[..2];
             let dest = objects_dir.join(sub).join(&o.hash);
-            if dest.exists() {
+            let ok = std::fs::metadata(&dest)
+                .map(|m| m.is_file() && (o.size == 0 || m.len() == o.size))
+                .unwrap_or(false);
+            if ok {
                 return None;
             }
             Some(AssetJob {
@@ -1578,17 +1727,29 @@ pub async fn download_file(
     dest: &Path,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    let want_zip = expects_zip_magic(dest);
     if let Ok(meta) = std::fs::metadata(dest) {
-        if meta.len() > 0 {
+        if meta.len() > 0 && (!want_zip || is_valid_zip_file(dest)) {
             return Ok(());
         }
+        let _ = std::fs::remove_file(dest);
     }
     // Flaky links drop a request now and then; a 4xx is final, the rest retry.
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match download_once(client, url, dest, cancel).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if want_zip && !is_valid_zip_file(dest) {
+                    let _ = std::fs::remove_file(dest);
+                    if attempt >= 3 {
+                        bail!("Скачан повреждённый архив (не ZIP/JAR)");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+                    continue;
+                }
+                return Ok(());
+            }
             Err(e) => {
                 let fatal = e.to_string().contains("Отменено")
                     || e
@@ -1628,11 +1789,22 @@ pub async fn download_file_progress(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<()> {
+    let want_zip = expects_zip_magic(dest);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         match crate::net::fetch_to(client, url, dest, cancel, progress).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if want_zip && !is_valid_zip_file(dest) {
+                    let _ = std::fs::remove_file(dest);
+                    if attempt >= 3 {
+                        bail!("Скачан повреждённый архив (не ZIP/JAR)");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+                    continue;
+                }
+                return Ok(());
+            }
             Err(e) => {
                 let fatal = e.to_string().contains("Отменено")
                     || e
@@ -1854,5 +2026,60 @@ mod live_tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         res.expect("install");
+    }
+
+    #[test]
+    fn html_or_empty_jar_is_rejected_by_zip_check() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sad-zipchk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let html_jar = dir.join("html.jar");
+        std::fs::write(&html_jar, b"<html><body>403 Forbidden</body></html>").unwrap();
+        let empty_jar = dir.join("empty.jar");
+        std::fs::write(&empty_jar, b"").unwrap();
+        let trunc_zip = dir.join("trunc.zip");
+        std::fs::write(&trunc_zip, b"PK\x03\x04broken").unwrap();
+        let good_jar = dir.join("good.jar");
+        {
+            let f = std::fs::File::create(&good_jar).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("META-INF/MANIFEST.MF", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"Manifest-Version: 1.0\r\n").unwrap();
+            z.finish().unwrap();
+        }
+
+        assert!(!is_valid_zip_file(&html_jar));
+        assert!(!is_valid_zip_file(&empty_jar));
+        assert!(!is_valid_zip_archive(&html_jar));
+        assert!(!is_valid_zip_archive(&trunc_zip));
+        assert!(is_valid_zip_file(&good_jar));
+        assert!(is_valid_zip_archive(&good_jar));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_path_and_coord_key_handle_classifier_and_extension() {
+        assert_eq!(
+            super::maven_path("net.minecraftforge:forge:1.20.1-47.4.28:universal").as_deref(),
+            Some("net/minecraftforge/forge/1.20.1-47.4.28/forge-1.20.1-47.4.28-universal.jar")
+        );
+        assert_eq!(
+            super::maven_path("org.lwjgl:lwjgl:3.3.1:natives-windows@jar").as_deref(),
+            Some("org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows.jar")
+        );
+        assert_eq!(
+            super::maven_path("net.fabricmc:intermediary:1.20.1@zip").as_deref(),
+            Some("net/fabricmc/intermediary/1.20.1/intermediary-1.20.1.zip")
+        );
+        assert_eq!(
+            super::maven_coord_key("org.ow2.asm:asm:9.6"),
+            super::maven_coord_key("org.ow2.asm:asm:9.7@jar")
+        );
+        assert_ne!(
+            super::maven_coord_key("org.ow2.asm:asm:9.7"),
+            super::maven_coord_key("org.ow2.asm:asm:9.7:sources")
+        );
     }
 }

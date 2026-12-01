@@ -113,7 +113,7 @@ pub fn button_sized(
     }
     let painter = ui.painter();
     painter.text(
-        rect.center(),
+        slot.center().round(),
         egui::Align2::CENTER_CENTER,
         label,
         theme::body(font_size),
@@ -210,14 +210,14 @@ pub fn button_icon(
             egui::StrokeKind::Inside,
         );
     }
-    let start_x = rect.left() + pad;
+    let start_x = slot.left() + pad;
     let icon_rect = Rect::from_center_size(
-        Pos2::new(start_x + icon_sz * 0.5, rect.center().y),
+        Pos2::new(start_x + icon_sz * 0.5, slot.center().y).round(),
         Vec2::splat(icon_sz),
     );
     icons::paint(ui.painter(), icon_rect, icon, fg, 1.5);
     ui.painter().text(
-        Pos2::new(start_x + icon_sz + gap, rect.center().y),
+        Pos2::new(start_x + icon_sz + gap, slot.center().y).round(),
         egui::Align2::LEFT_CENTER,
         label,
         font,
@@ -240,7 +240,7 @@ pub fn chip(ui: &mut Ui, skin: &Skin, label: &str, selected: bool) -> Response {
     let (sel, fg) = chip_body(ui, skin, rect, &resp, selected);
     let _ = sel;
     ui.painter().text(
-        rect.center(),
+        rect.center().round(),
         egui::Align2::CENTER_CENTER,
         label,
         theme::body(12.5),
@@ -293,12 +293,12 @@ pub fn chip_icon(ui: &mut Ui, skin: &Skin, icon: Icon, label: &str, selected: bo
     let (_, fg) = chip_body(ui, skin, rect, &resp, selected);
     let start_x = rect.left() + 11.0;
     let icon_rect = Rect::from_min_size(
-        Pos2::new(start_x, rect.center().y - icon_sz * 0.5),
+        Pos2::new(start_x, rect.center().y - icon_sz * 0.5).round(),
         Vec2::splat(icon_sz),
     );
     icons::paint(ui.painter(), icon_rect, icon, fg, 1.5);
 
-    let text_pos = Pos2::new(start_x + icon_sz + gap, rect.center().y);
+    let text_pos = Pos2::new(start_x + icon_sz + gap, rect.center().y).round();
     ui.painter().text(
         text_pos,
         egui::Align2::LEFT_CENTER,
@@ -591,7 +591,7 @@ pub fn badge(ui: &mut Ui, skin: &Skin, text: &str, filled: bool) {
         );
     }
     ui.painter().text(
-        rect.center(),
+        rect.center().round(),
         egui::Align2::CENTER_CENTER,
         text,
         theme::mono(9.5),
@@ -613,7 +613,7 @@ pub fn semantic_badge(ui: &mut Ui, text: &str, color: Color32) {
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
-        rect.center(),
+        rect.center().round(),
         egui::Align2::CENTER_CENTER,
         text,
         theme::mono(9.5),
@@ -764,7 +764,7 @@ pub fn text_fit(
     };
     let galley = painter.layout_job(job);
     let rect = align.anchor_size(pos, galley.size());
-    painter.galley(rect.min, galley, color);
+    painter.galley(rect.min.round(), galley, color);
     rect
 }
 

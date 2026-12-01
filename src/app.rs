@@ -790,8 +790,11 @@ pub struct Launcher {
     pack_info_rx: Receiver<(String, Option<crate::packinfo::PackInfo>)>,
     /// The launcher minimised itself for the game — restore when it ends.
     pub minimized_for_game: bool,
-    /// «Играть» waits for a mod download (FTB fill) and then runs.
+    /// «Играть» waits for a mod download (FTB fill / modpack download) and then runs.
     pub launch_after_mods: Option<Option<String>>,
+    /// Active profile has files that failed to download during pack install:
+    /// `(profile_id, pack_title, warning)`.
+    pub pack_incomplete: Option<(String, String, String)>,
     /// Builds already checked for FTB mods this session (one try each).
     pub ftb_tried: HashSet<String>,
     /// Missing-dependency sets already fetched this session (no loops).
@@ -1362,6 +1365,7 @@ impl Launcher {
             pack_info_rx,
             minimized_for_game: false,
             launch_after_mods: None,
+            pack_incomplete: None,
             ftb_tried: HashSet::new(),
             deps_tried: HashSet::new(),
             started: Instant::now(),
@@ -1511,7 +1515,14 @@ impl Launcher {
         if self.tab != tab {
             self.tab = tab;
             self.tab_at = Instant::now();
+            self.confirm_delete = None;
         }
+    }
+
+    pub fn invalidate_profile_state(&mut self) {
+        self.shared.set_cfg(self.cfg.clone());
+        self.effects_applied = None;
+        self.shared.set_last_crash(None);
     }
 
     pub fn refresh_installed(&self) {
@@ -2251,6 +2262,12 @@ impl Launcher {
             self.toast("Игра уже запущена");
             return;
         }
+        if self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+            self.launch_after_mods = Some(target);
+            self.toast("Сборка ещё скачивается — игра откроется сама");
+            return;
+        }
+        self.shared.set_last_crash(None);
         let spec = self.active_spec();
         // A Modrinth FTB pack installed earlier may still lack the FTB mods
         // (they are not on Modrinth): fetch them first, then start.
@@ -2560,7 +2577,12 @@ impl Launcher {
                         self.cfg.selected_version = task.version.clone();
                         self.save_cfg();
                         let target = self.pending_target.take();
-                        self.launch_to(target.as_deref());
+                        if self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+                            self.launch_after_mods = Some(target);
+                            self.toast("Клиент готов — докачиваю моды, потом запущу");
+                        } else {
+                            self.launch_to(target.as_deref());
+                        }
                     }
                 } else if task.error.as_deref().map(|e| e.contains("Отменено")).unwrap_or(false) {
                     self.toast("Установка отменена");
@@ -2641,15 +2663,20 @@ impl Launcher {
         if mod_finished {
             if let Some(task) = self.mod_task.take() {
                 self.touch_mods();
+                if task.error.is_none() && task.warn.is_none() {
+                    if self.pack_incomplete.as_ref().map(|(id, _, _)| id == &self.cfg.active_profile).unwrap_or(false) {
+                        self.pack_incomplete = None;
+                    }
+                }
                 if let Some(target) = self.launch_after_mods.take() {
-                    if task.error.is_none() {
-                        if let Some(w) = &task.warn {
-                            self.toast(format!("Внимание: {w}"));
-                        }
+                    if let Some(err) = &task.error {
+                        self.toast(format!("Моды не скачались: {err}"));
+                    } else if let Some(w) = &task.warn {
+                        self.pack_incomplete = Some((self.cfg.active_profile.clone(), task.title.clone(), w.clone()));
+                        self.toast(format!("Модпак «{}» неполный: {w}", task.title));
+                    } else {
                         self.toast("Моды на месте — запускаю");
                         self.play(target);
-                    } else {
-                        self.toast(format!("Моды не скачались: {}", task.error.clone().unwrap_or_default()));
                     }
                 } else if let Some(path) = task.path {
                     if task.kind == mods::KIND_MODPACK {
@@ -2657,15 +2684,20 @@ impl Launcher {
                         if let Ok(mut checks) = self.pack_checks.lock() {
                             checks.clear();
                         }
-                        self.toast(format!("Модпак «{}» готов — жми «Играть»", task.title));
+                        if let Some(w) = &task.warn {
+                            self.pack_incomplete = Some((self.cfg.active_profile.clone(), task.title.clone(), w.clone()));
+                            self.toast(format!("Модпак «{}»: {w}", task.title));
+                        } else {
+                            self.toast(format!("Модпак «{}» готов — жми «Играть»", task.title));
+                        }
                     } else {
                         self.toast(format!(
                             "Установлено: {}",
                             path.file_name().and_then(|s| s.to_str()).unwrap_or("")
                         ));
-                    }
-                    if let Some(w) = task.warn {
-                        self.toast(format!("Внимание: {w}"));
+                        if let Some(w) = &task.warn {
+                            self.toast(format!("Внимание: {w}"));
+                        }
                     }
                 } else if task.error.as_deref().map(|e| e.contains("Отменено")).unwrap_or(false) {
                     self.toast("Скачивание отменено");
@@ -2852,7 +2884,11 @@ impl Launcher {
 
         let running = self.shared.is_game_running();
         if self.was_running && !running {
-            self.toast("Игра завершилась");
+            if let Some(crash) = self.shared.last_crash() {
+                self.toast(crash.title);
+            } else {
+                self.toast("Игра завершилась");
+            }
             if self.minimized_for_game {
                 self.minimized_for_game = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -3314,7 +3350,7 @@ impl Launcher {
             skin.dim(),
         );
         if resp.clicked() {
-            self.tab = Tab::Server;
+            self.go(Tab::Server);
         }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3405,11 +3441,11 @@ impl Launcher {
             })
             .collect();
         if let Some((_, active_rect, _)) = rows.iter().find(|(t, _, _)| *t == self.tab) {
-            let y = theme::tween(ui.ctx(), Id::unique("rail-highlight"), active_rect.top(), 0.26);
-            let hl = Rect::from_min_size(Pos2::new(active_rect.left(), y), active_rect.size());
+            let y = theme::tween(ui.ctx(), Id::unique("rail-highlight"), active_rect.top(), 0.26).round();
+            let hl = Rect::from_min_size(Pos2::new(active_rect.left(), y).round(), active_rect.size());
             ui.painter().rect_filled(hl, CornerRadius::same(10), skin.fill());
             ui.painter().rect_filled(
-                Rect::from_center_size(Pos2::new(hl.left() + 2.0, hl.center().y), Vec2::new(2.0, 16.0)),
+                Rect::from_center_size(Pos2::new(hl.left() + 2.0, hl.center().y).round(), Vec2::new(2.0, 16.0)),
                 CornerRadius::same(1),
                 skin.ink(),
             );
@@ -3431,7 +3467,7 @@ impl Launcher {
             icons::paint(
                 ui.painter(),
                 Rect::from_center_size(
-                    Pos2::new(rect.left() + 25.0, rect.center().y),
+                    Pos2::new(rect.left() + 25.0, rect.center().y).round(),
                     Vec2::splat(17.0),
                 ),
                 tab.icon(),
@@ -3439,7 +3475,7 @@ impl Launcher {
                 1.5,
             );
             ui.painter().text(
-                Pos2::new(rect.left() + 46.0, rect.center().y),
+                Pos2::new(rect.left() + 46.0, rect.center().y).round(),
                 Align2::LEFT_CENTER,
                 tab.label(),
                 theme::body(13.5),
@@ -4565,10 +4601,10 @@ impl Launcher {
             let mut painter = painter.clone();
             painter.multiply_opacity(enter * exit);
             let galley = painter.layout_no_wrap(t.text.clone(), theme::body(12.5), skin.ink());
-            let w = (galley.size().x + 28.0).min(screen.width() - 80.0);
-            let rise = theme::travel(14.0) * (1.0 - enter);
+            let w = (galley.size().x + 28.0).min((screen.width() - 80.0).max(120.0)).round();
+            let rise = (theme::travel(14.0) * (1.0 - enter)).round();
             let rect = Rect::from_min_size(
-                Pos2::new(screen.center().x - w / 2.0, y - 32.0 + rise),
+                Pos2::new(screen.center().x - w / 2.0, y - 32.0 + rise).round(),
                 Vec2::new(w, 32.0),
             );
             painter.add(
@@ -4591,10 +4627,14 @@ impl Launcher {
                 Stroke::new(1.0, skin.line()),
                 egui::StrokeKind::Inside,
             );
-            painter.galley(
-                Pos2::new(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
-                galley,
+            widgets::text_fit(
+                &painter,
+                Pos2::new(rect.left() + 14.0, rect.center().y).round(),
+                Align2::LEFT_CENTER,
+                &t.text,
+                theme::body(12.5),
                 skin.ink(),
+                (w - 28.0).max(40.0),
             );
             y -= 40.0 * enter.max(0.3);
         }

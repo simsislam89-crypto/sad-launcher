@@ -742,14 +742,9 @@ fn hit_card(
     busy: bool,
     appear: f32,
 ) -> (bool, bool, bool) {
-    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
-    let lift = if theme::reduced_motion() {
-        0.0
-    } else {
-        let raw = theme::travel(6.0) * (1.0 - appear) - theme::travel(2.0) * hover;
-        if raw.abs() < 0.05 { 0.0 } else { raw }
-    };
-    let rect = slot.translate(Vec2::new(0.0, lift));
+    let card_id = egui::Id::unique(("mod-card", &hit.source, &hit.id));
+    let hover = ui.ctx().animate_bool_with_time(card_id, resp.hovered(), 0.14);
+    let rect = slot.round();
     let mut p = ui.painter().clone();
     p.multiply_opacity(0.25 + 0.75 * appear);
 
@@ -779,10 +774,10 @@ fn hit_card(
 
     let cell_w = slot.width();
     let irect = Rect::from_min_size(
-        Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
-        Vec2::new(cell_w - 24.0, 120.0),
+        Pos2::new(rect.left() + 12.0, rect.top() + 12.0).round(),
+        Vec2::new((cell_w - 24.0).round(), 120.0),
     );
-    let fade = ui.ctx().animate_bool_with_time(resp.id.with("img"), icon.is_some(), 0.20);
+    let fade = ui.ctx().animate_bool_with_time(card_id.with("img"), icon.is_some(), 0.20);
     if let Some(tex) = icon {
         p.image(
             tex.id(),
@@ -792,31 +787,31 @@ fn hit_card(
         );
     } else {
         p.rect_filled(irect, CornerRadius::same(10), skin.fill());
-        crate::icons::paint(&p, Rect::from_center_size(irect.center(), Vec2::splat(30.0)), Icon::Cube, skin.faint(), 1.4);
+        crate::icons::paint(&p, Rect::from_center_size(irect.center().round(), Vec2::splat(30.0)), Icon::Cube, skin.faint(), 1.4);
     }
     p.rect_stroke(irect, CornerRadius::same(10), Stroke::new(1.0, skin.line_soft()), egui::StrokeKind::Inside);
     if !hit.tags.is_empty() {
         let font = theme::mono(8.5);
         let galley = p.layout_no_wrap(truncate(&hit.tags, 20), font, skin.ink());
         let pill = Rect::from_min_size(
-            Pos2::new(irect.left() + 6.0, irect.bottom() - 6.0 - 16.0),
-            Vec2::new(galley.size().x + 12.0, 16.0),
+            Pos2::new(irect.left() + 6.0, irect.bottom() - 6.0 - 16.0).round(),
+            Vec2::new((galley.size().x + 12.0).round(), 16.0),
         );
         p.rect_filled(pill, CornerRadius::same(8), egui::Color32::from_black_alpha(190));
-        p.galley(Pos2::new(pill.left() + 6.0, pill.center().y - galley.size().y / 2.0), galley, skin.ink());
+        p.galley(Pos2::new(pill.left() + 6.0, pill.center().y - galley.size().y / 2.0).round(), galley, skin.ink());
     }
     // Freshness: when the project last shipped a file («3 дн. назад»).
     let ago = mods::ago(&hit.updated, crate::util::now_unix());
     if !ago.is_empty() {
         let font = theme::mono(8.5);
         let galley = p.layout_no_wrap(ago, font, skin.ink());
-        let w = galley.size().x + 12.0 + 12.0;
+        let w = (galley.size().x + 12.0 + 12.0).round();
         // Top-right corner: the bottom-left one holds «1.20.1 · Forge».
-        let pill = Rect::from_min_size(Pos2::new(irect.right() - 6.0 - w, irect.top() + 6.0), Vec2::new(w, 16.0));
+        let pill = Rect::from_min_size(Pos2::new(irect.right() - 6.0 - w, irect.top() + 6.0).round(), Vec2::new(w, 16.0));
         p.rect_filled(pill, CornerRadius::same(8), egui::Color32::from_black_alpha(190));
-        let icon = Rect::from_center_size(Pos2::new(pill.left() + 10.0, pill.center().y), Vec2::splat(9.0));
+        let icon = Rect::from_center_size(Pos2::new(pill.left() + 10.0, pill.center().y).round(), Vec2::splat(9.0));
         crate::icons::paint(&p, icon, Icon::Refresh, skin.ink(), 1.3);
-        p.galley(Pos2::new(pill.left() + 18.0, pill.center().y - galley.size().y / 2.0), galley, skin.ink());
+        p.galley(Pos2::new(pill.left() + 18.0, pill.center().y - galley.size().y / 2.0).round(), galley, skin.ink());
     }
 
     // Text lines are measured with the real font and end with «…» —
@@ -835,12 +830,11 @@ fn hit_card(
         None => Some(format!("{} · {}", downloads_label(hit.downloads), if hit.source == "curseforge" { "CurseForge" } else { "Modrinth" })),
     };
     if let Some(meta_txt) = meta {
-        let icon_rect = Rect::from_center_size(Pos2::new(x + 5.0, ty + 61.5), Vec2::splat(10.0));
+        let icon_rect = Rect::from_center_size(Pos2::new(x + 5.0, ty + 61.5).round(), Vec2::splat(10.0));
         crate::icons::paint(&p, icon_rect, Icon::ArrowDown, skin.faint(), 1.6);
         widgets::text_fit(&p, Pos2::new(x + 13.0, ty + 55.0), Align2::LEFT_TOP, &meta_txt, theme::mono(10.5), skin.faint(), (w - 13.0).max(20.0));
     }
 
-    let _ = busy;
     let mut add = false;
     let mut install = false;
     let mut child = ui.new_child(
@@ -856,7 +850,7 @@ fn hit_card(
     } else {
         ("Скачать", "Скачать в активную сборку прямо сейчас")
     };
-    if widgets::button_sized(&mut child, skin, main_label, Btn::Primary, true, 26.0, 11.0, 10.0)
+    if widgets::button_sized(&mut child, skin, main_label, Btn::Primary, !busy, 26.0, 11.0, 10.0)
         .on_hover_text(main_hint)
         .clicked()
     {
@@ -1006,13 +1000,19 @@ fn draw_detail(app: &mut Launcher, ui: &mut Ui, skin: &Skin, hit: ModHit, busy: 
             match &body_state {
                 None => {
                     ui.add_space(4.0);
+                    let pulse = if theme::reduced_motion() {
+                        0.4
+                    } else {
+                        0.6 + 0.4 * ((ui.input(|i| i.time) as f32) * 3.0).sin().abs()
+                    };
                     for w in [0.92, 0.85, 0.97, 0.6] {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() * w, 10.0), Sense::hover());
-                        let pulse = 0.6 + 0.4 * ((ui.input(|i| i.time) as f32) * 3.0).sin().abs();
                         ui.painter().rect_filled(r, CornerRadius::same(5), skin.fill().gamma_multiply(1.0 + pulse));
                         ui.add_space(4.0);
                     }
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    if !theme::reduced_motion() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
                 }
                 Some(Err(e)) => {
                     ui.label(RichText::new(truncate(e, 220)).font(theme::body(12.0)).color(skin.dim()));

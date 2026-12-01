@@ -781,7 +781,18 @@ impl Launcher {
             }
         }
         if reset {
-            self.cfg = config::Config::default();
+            let mut next = config::Config::default();
+            next.nickname = self.cfg.nickname.clone();
+            next.first_run_done = self.cfg.first_run_done;
+            next.device_id = self.cfg.device_id.clone();
+            next.active_profile = self.cfg.active_profile.clone();
+            next.instances_v2 = self.cfg.instances_v2;
+            self.cfg = next;
+            self.wallpaper_key.clear();
+            self.wallpaper_tex = None;
+            self.skin_key.clear();
+            self.skin_tex = None;
+            self.invalidate_profile_state();
             self.server_port_buf = self.cfg.server_port.to_string();
             self.server_mem_saved = self.cfg.server_memory_mb;
             self.save_cfg();

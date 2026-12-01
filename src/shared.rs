@@ -18,6 +18,14 @@ pub enum LogKind {
     Error,
 }
 
+#[derive(Clone, Debug)]
+pub struct CrashInfo {
+    pub title: String,
+    pub hint: String,
+    pub log_path: PathBuf,
+    pub can_repair: bool,
+}
+
 pub struct Shared {
     pub cfg: RwLock<Config>,
     pub versions: Mutex<Vec<VersionSummary>>,
@@ -27,10 +35,12 @@ pub struct Shared {
     pub java: Mutex<Option<JavaInfo>>,
     // --------------------------------------------------------- client game
     pub game_running: AtomicBool,
+    pub game_stopped_by_user: AtomicBool,
     pub game_pid: AtomicU32,
     pub game: Mutex<Option<Child>>,
     pub game_log: Mutex<VecDeque<String>>,
     pub game_log_path: Mutex<Option<PathBuf>>,
+    pub last_crash: Mutex<Option<CrashInfo>>,
     /// Missing mod dependencies the running game reported:
     /// (ids, (id, requested by) pairs, when last updated).
     pub missing_mods: Mutex<Option<(Vec<String>, Vec<(String, String)>, Instant)>>,
@@ -56,10 +66,12 @@ impl Shared {
             installed: Mutex::new(Vec::new()),
             java: Mutex::new(None),
             game_running: AtomicBool::new(false),
+            game_stopped_by_user: AtomicBool::new(false),
             game_pid: AtomicU32::new(0),
             game: Mutex::new(None),
             game_log: Mutex::new(VecDeque::new()),
             game_log_path: Mutex::new(None),
+            last_crash: Mutex::new(None),
             missing_mods: Mutex::new(None),
             mc_running: AtomicBool::new(false),
             mc_busy: AtomicBool::new(false),
@@ -183,6 +195,16 @@ impl Shared {
         }
     }
 
+
+    pub fn last_crash(&self) -> Option<CrashInfo> {
+        self.last_crash.lock().ok().and_then(|c| c.clone())
+    }
+
+    pub fn set_last_crash(&self, crash: Option<CrashInfo>) {
+        if let Ok(mut guard) = self.last_crash.lock() {
+            *guard = crash;
+        }
+    }
 
     /// Only the last `n` lines — cheap for per-frame UI reads.
     pub fn game_log_tail(&self, n: usize) -> Vec<String> {
