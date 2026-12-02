@@ -390,17 +390,19 @@ impl Launcher {
             let room_snap = self.room.as_ref().map(|room| {
                 let me = room.me();
                 let members = room.members();
-                let reaches: Vec<(String, String, crate::room::Reach)> = members
+                let my_lan_str = lan_ip.as_deref().unwrap_or("");
+                let reaches: Vec<(String, String, crate::room::Reach, bool)> = members
                     .iter()
                     .filter(|m| m.presence.host && m.presence.id != me.id)
                     .map(|m| {
-                        let target = crate::room::best_address(&my_public_str, &m.presence);
-                        let reach = if target.is_empty() {
-                            crate::room::Reach::Closed
-                        } else {
-                            room.reach(&m.presence.id, &target, &ctx)
-                        };
-                        (m.presence.id.clone(), target, reach)
+                        let (target, reach, via_lan) = room.probe_host(
+                            &m.presence.id,
+                            &my_public_str,
+                            my_lan_str,
+                            &m.presence,
+                            &ctx,
+                        );
+                        (m.presence.id.clone(), target, reach, via_lan)
                     })
                     .collect();
                 (me, members, reaches)
@@ -440,21 +442,41 @@ impl Launcher {
                         }
                         if me.host {
                             ui.add_space(6.0);
-                            let (utext, ucol) = match (&self.upnp_rx, &self.upnp_state) {
-                                (Some(_), _) => ("Открываю порт (UPnP)…".to_string(), skin.dim()),
-                                (None, Some((p, Ok(o)))) => match &o.external_ip {
-                                    Some(ip) if crate::upnp::is_unreachable_ip(ip) => (
-                                        format!("CGNAT ({ip}) — играйте в одной сети / Radmin VPN"),
-                                        skin.red(),
+                            let port_now = me.port.max(self.cfg.host_port);
+                            let local_open = self
+                                .host_local_open
+                                .and_then(|(p, _, ok)| (p == port_now).then_some(ok));
+                            let lan_label = lan_ip
+                                .as_deref()
+                                .map(|ip| format!("{ip}:{port_now}"))
+                                .unwrap_or_else(|| format!("порт {port_now}"));
+                            let (utext, ucol) = match local_open {
+                                Some(true) => match (&self.upnp_rx, &self.upnp_state) {
+                                    (Some(_), _) => (
+                                        format!("Открыт в одной сети ({lan_label}) · проверяю UPnP…"),
+                                        skin.green(),
                                     ),
-                                    Some(ip) if !my_public_str.is_empty() && ip != &my_public_str => (
-                                        format!("Двойной NAT ({ip} ≠ {my_public_str}) — лучше одна сеть / Radmin"),
-                                        skin.red(),
+                                    (None, Some((p, Ok(o)))) => match &o.external_ip {
+                                        Some(ip) if crate::upnp::is_unreachable_ip(ip) => (
+                                            format!("Открыт в одной сети ({lan_label}) · CGNAT ({ip})"),
+                                            skin.green(),
+                                        ),
+                                        Some(ip) if !my_public_str.is_empty() && ip != &my_public_str => (
+                                            format!("Открыт в одной сети ({lan_label}) · двойной NAT"),
+                                            skin.green(),
+                                        ),
+                                        _ => (format!("Открыт в сети и интернете (порт {p})"), skin.green()),
+                                    },
+                                    (None, Some((_, Err(_)))) | (None, None) => (
+                                        format!("Открыт в одной сети ({lan_label}) · без UPnP (одна сеть / Radmin)"),
+                                        skin.green(),
                                     ),
-                                    _ => (format!("Порт {p} открыт по UPnP"), skin.green()),
                                 },
-                                (None, Some((p, Err(e)))) => (format!("UPnP {p}: {e}"), skin.red()),
-                                (None, None) => (String::new(), skin.faint()),
+                                Some(false) => (
+                                    format!("Порт {port_now} не открыт — в игре Esc → Открыть для сети или запусти сервер"),
+                                    skin.red(),
+                                ),
+                                None => (format!("Проверяю порт {port_now}…"), skin.dim()),
                             };
                             if !utext.is_empty() {
                                 ui.add(
@@ -473,7 +495,9 @@ impl Launcher {
                 for m in &members {
                     let p = &m.presence;
                     let is_me = p.id == me.id;
-                    let same_net = !is_me && crate::room::same_network(&my_public_str, p);
+                    let probed = reaches.iter().find(|(id, _, _, _)| id == &p.id);
+                    let via_lan = probed.map(|(_, _, _, l)| *l).unwrap_or(false);
+                    let same_net = !is_me && (via_lan || crate::room::same_network(&my_public_str, p));
                     let lan_addr = if p.lan.is_empty() {
                         String::new()
                     } else {
@@ -510,7 +534,7 @@ impl Launcher {
                                     .color(skin.faint()),
                             );
                             if p.host && !is_me {
-                                if let Some((_, target, reach)) = reaches.iter().find(|(id, _, _)| id == &p.id) {
+                                if let Some((_, target, reach, _)) = probed {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if !target.is_empty() {
                                             if widgets::button_sized(
@@ -649,7 +673,7 @@ impl Launcher {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Порт:").font(theme::body(12.0)).color(skin.dim()));
-                    widgets::compact_input(
+                    let fp_resp = widgets::compact_input(
                         ui,
                         skin,
                         "friend-port",
@@ -659,6 +683,13 @@ impl Launcher {
                         26.0,
                         theme::mono(11.5),
                     );
+                    if fp_resp.changed() {
+                        if let Ok(p) = self.friend_port.trim().parse::<u16>() {
+                            if p > 0 {
+                                host_port_changed = Some(p);
+                            }
+                        }
+                    }
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("Сеть:")
@@ -806,7 +837,13 @@ impl Launcher {
         }
         if let Some(p) = host_port_changed {
             self.cfg.host_port = p;
-            self.friend_port = p.to_string();
+            let s = p.to_string();
+            if self.host_port_buf.trim() != s {
+                self.host_port_buf = s.clone();
+            }
+            if self.friend_port.trim() != s {
+                self.friend_port = s;
+            }
             self.save_cfg();
             let hosting = self.room.as_ref().map(|r| r.me().host).unwrap_or(false);
             if let Some(room) = &self.room {

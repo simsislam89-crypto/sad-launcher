@@ -222,6 +222,48 @@ fn shortcut_on_this_thread(link: &Path, target: &Path, description: &str) -> boo
 extern "system" {
     fn GetIpForwardTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
     fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+    fn GetIfEntry(p_if_row: *mut MibIfRow) -> u32;
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct MibIfRow {
+    wsz_name: [u16; 256],
+    dw_index: u32,
+    dw_type: u32,
+    dw_mtu: u32,
+    dw_speed: u32,
+    dw_phys_addr_len: u32,
+    b_phys_addr: [u8; 8],
+    dw_admin_status: u32,
+    dw_oper_status: u32,
+    dw_last_change: u32,
+    dw_in_octets: u32,
+    dw_in_ucast_pkts: u32,
+    dw_in_nucast_pkts: u32,
+    dw_in_discards: u32,
+    dw_in_errors: u32,
+    dw_in_unknown_protos: u32,
+    dw_out_octets: u32,
+    dw_out_ucast_pkts: u32,
+    dw_out_nucast_pkts: u32,
+    dw_out_discards: u32,
+    dw_out_errors: u32,
+    dw_out_qlen: u32,
+    dw_descr_len: u32,
+    b_descr: [u8; 256],
+}
+
+impl Default for MibIfRow {
+    fn default() -> Self {
+        // SAFETY: all fields are integers/integer arrays; zeroed MIB_IFROW is valid.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 /// Calls a «size first» IP helper function into a byte buffer.
@@ -252,24 +294,79 @@ fn ip_at(buf: &[u8], at: usize) -> Option<std::net::Ipv4Addr> {
 /// One default route: (gateway, interface address, metric).
 pub type DefaultRoute = (std::net::Ipv4Addr, std::net::Ipv4Addr, u32);
 
-/// Every IPv4 default route (0.0.0.0/0) with its interface address — what
-/// `route print -4` lists under «Active Routes» for 0.0.0.0.
-pub fn default_routes() -> Vec<DefaultRoute> {
-    // MIB_IPADDRROW: addr, index, mask, bcast, reasm, (u16, u16) = 24 bytes.
-    let mut addrs: Vec<(u32, std::net::Ipv4Addr)> = Vec::new();
+/// Full IPv4 interface/route candidate with Win32 adapter metadata.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct RouteCandidate {
+    pub gateway: std::net::Ipv4Addr,
+    pub iface: std::net::Ipv4Addr,
+    pub prefix_len: u8,
+    pub metric: u32,
+    pub if_type: u32,
+    pub oper_up: bool,
+    pub descr: String,
+}
+
+#[allow(dead_code)]
+fn if_entry(index: u32) -> Option<(u32, bool, String)> {
+    let mut row = MibIfRow {
+        dw_index: index,
+        ..Default::default()
+    };
+    // SAFETY: `dw_index` is set and `row` matches Win32 `MIB_IFROW` layout.
+    let rc = unsafe { GetIfEntry(&mut row) };
+    if rc != 0 {
+        return None;
+    }
+    let raw_len = (row.dw_descr_len as usize).min(row.b_descr.len());
+    let slice = &row.b_descr[..raw_len];
+    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let descr = String::from_utf8_lossy(&slice[..nul]).trim().to_string();
+    Some((row.dw_type, row.dw_oper_status >= 4, descr))
+}
+
+/// Sets `IP_MULTICAST_IF` so SSDP multicast packets go out the home Wi-Fi/Ethernet NIC,
+/// not a VPN TUN adapter.
+#[allow(dead_code)]
+pub fn set_multicast_if(sock: &std::net::UdpSocket, iface: std::net::Ipv4Addr) {
+    use std::os::windows::io::AsRawSocket;
+    let bytes = iface.octets();
+    // SAFETY: valid socket handle and 4-byte IPv4 interface address for IP_MULTICAST_IF (9).
+    unsafe {
+        let _ = setsockopt(sock.as_raw_socket() as usize, 0, 9, bytes.as_ptr(), 4);
+    }
+}
+
+/// Every IPv4 default route (0.0.0.0/0) plus operational physical LAN addresses,
+/// enriched with adapter type and description from `GetIfEntry`.
+#[allow(dead_code)]
+pub fn route_candidates() -> Vec<RouteCandidate> {
+    let mut addrs: Vec<(u32, std::net::Ipv4Addr, u8)> = Vec::new();
     if let Some(buf) = ip_table(GetIpAddrTable) {
         let n = u32_at(&buf, 0).unwrap_or(0) as usize;
         for i in 0..n {
             let at = 4 + i * 24;
-            if let (Some(ip), Some(index)) = (ip_at(&buf, at), u32_at(&buf, at + 4)) {
-                addrs.push((index, ip));
+            if let (Some(ip), Some(index), Some(mask)) = (
+                ip_at(&buf, at),
+                u32_at(&buf, at + 4),
+                ip_at(&buf, at + 8),
+            ) {
+                let prefix_len = u32::from(mask).count_ones() as u8;
+                addrs.push((index, ip, prefix_len));
             }
         }
     }
-    // MIB_IPFORWARDROW: 14 DWORDs = 56 bytes: dest, mask, policy, next hop,
-    // if index, type, proto, age, next hop AS, metric1..5. On Vista+
-    // metric1 already includes the interface metric (as `route print`).
+
+    let mut meta: std::collections::HashMap<u32, (u32, bool, String)> =
+        std::collections::HashMap::new();
+    let mut get_meta = |index: u32| -> (u32, bool, String) {
+        meta.entry(index)
+            .or_insert_with(|| if_entry(index).unwrap_or((0, true, String::new())))
+            .clone()
+    };
+
     let mut out = Vec::new();
+    let mut seen_iface_indexes = std::collections::HashSet::new();
     if let Some(buf) = ip_table(GetIpForwardTable) {
         let n = u32_at(&buf, 0).unwrap_or(0) as usize;
         for i in 0..n {
@@ -286,12 +383,56 @@ pub fn default_routes() -> Vec<DefaultRoute> {
             if !dest.is_unspecified() || !mask.is_unspecified() {
                 continue;
             }
-            if let Some((_, iface)) = addrs.iter().find(|(idx, _)| *idx == index) {
-                out.push((gw, *iface, metric));
+            if let Some((_, iface, prefix_len)) = addrs.iter().find(|(idx, _, _)| *idx == index) {
+                let (if_type, oper_up, descr) = get_meta(index);
+                seen_iface_indexes.insert(index);
+                out.push(RouteCandidate {
+                    gateway: gw,
+                    iface: *iface,
+                    prefix_len: *prefix_len,
+                    metric,
+                    if_type,
+                    oper_up,
+                    descr,
+                });
             }
         }
     }
+
+    // Also include operational physical LAN interfaces without a default gateway
+    // (offline LAN / ad-hoc router setup).
+    for (index, iface, prefix_len) in addrs {
+        if seen_iface_indexes.contains(&index)
+            || !iface.is_private()
+            || iface.is_loopback()
+            || iface.is_link_local()
+        {
+            continue;
+        }
+        let (if_type, oper_up, descr) = get_meta(index);
+        if (if_type == 6 || if_type == 71) && oper_up {
+            out.push(RouteCandidate {
+                gateway: std::net::Ipv4Addr::UNSPECIFIED,
+                iface,
+                prefix_len,
+                metric: u32::MAX,
+                if_type,
+                oper_up,
+                descr,
+            });
+        }
+    }
     out
+}
+
+/// Every IPv4 default route (0.0.0.0/0) with its interface address — what
+/// `route print -4` lists under «Active Routes» for 0.0.0.0.
+pub fn default_routes() -> Vec<DefaultRoute> {
+    route_candidates()
+        .into_iter()
+        .filter(|r| !r.gateway.is_unspecified())
+        .map(|r| (r.gateway, r.iface, r.metric))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -368,6 +509,23 @@ mod tests {
         for (gw, iface, metric) in default_routes() {
             println!("default via {gw} on {iface} metric {metric}");
             assert!(!iface.is_unspecified());
+        }
+    }
+
+    #[test]
+    fn mib_if_row_size_matches_win32_abi() {
+        assert_eq!(std::mem::size_of::<MibIfRow>(), 860);
+    }
+
+    #[test]
+    fn route_candidates_reads_real_adapters() {
+        let list = route_candidates();
+        for r in &list {
+            println!(
+                "cand: iface={}/{} gw={} metric={} type={} up={} descr={:?}",
+                r.iface, r.prefix_len, r.gateway, r.metric, r.if_type, r.oper_up, r.descr
+            );
+            assert!(!r.iface.is_unspecified());
         }
     }
 }

@@ -22,6 +22,7 @@ mod platform;
 mod pomme;
 mod room;
 mod server;
+mod session;
 mod shared;
 mod theme;
 mod unpack;

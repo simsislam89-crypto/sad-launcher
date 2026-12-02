@@ -320,6 +320,7 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
                     drop(guard);
                     shared.game_running.store(false, Ordering::SeqCst);
                     shared.set_game_pid(0);
+                    shared.game_lan_port.store(0, Ordering::SeqCst);
                     shared.push_game(format!("[Madrid] Игра завершилась · {status}"));
                     let by_user = shared.game_stopped_by_user.load(Ordering::SeqCst);
                     if !status.success() && !by_user {
@@ -341,6 +342,7 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
                     drop(guard);
                     shared.game_running.store(false, Ordering::SeqCst);
                     shared.set_game_pid(0);
+                    shared.game_lan_port.store(0, Ordering::SeqCst);
                     shared.push_game(format!("[Madrid] Ошибка процесса: {e}"));
                     break;
                 }
@@ -455,6 +457,7 @@ pub fn stop(shared: &Arc<Shared>) -> bool {
             let _ = child.wait();
             shared.game_running.store(false, Ordering::SeqCst);
             shared.set_game_pid(0);
+            shared.game_lan_port.store(0, Ordering::SeqCst);
             shared.push_game("[Madrid] Остановлено пользователем");
             return true;
         }
@@ -562,6 +565,15 @@ fn build_args(
         "-Dminecraft.launcher.brand=SadLauncher".into(),
         format!("-Dminecraft.launcher.version={}", config::VERSION),
     ];
+    if let Some(session_port) = crate::session::port() {
+        out.extend([
+            "-Dminecraft.api.auth.host=https://authserver.mojang.com".into(),
+            "-Dminecraft.api.account.host=https://api.mojang.com".into(),
+            format!("-Dminecraft.api.session.host=http://127.0.0.1:{session_port}"),
+            "-Dminecraft.api.services.host=https://api.minecraftservices.com".into(),
+            format!("-Dminecraft.api.discovery.host=http://127.0.0.1:{session_port}/discovery"),
+        ]);
+    }
     out.extend(client_flags(mem as u64));
     out.push("-XX:+HeapDumpOnOutOfMemoryError".into());
     out.push(format!(
@@ -1655,6 +1667,8 @@ x = 1
         let (args, _) = super::build_args(&shared, &cfg, &resolved, None).unwrap();
         assert!(args.iter().any(|a| a.starts_with("-Djava.library.path=")));
         assert!(args.iter().any(|a| a == "-cp"));
+        assert!(args.iter().any(|a| a.starts_with("-Dminecraft.api.session.host=http://127.0.0.1:")));
+        assert!(args.iter().any(|a| a.starts_with("-Dminecraft.api.discovery.host=http://127.0.0.1:")));
         let _ = std::fs::remove_dir_all(&game);
     }
 }

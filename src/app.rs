@@ -24,7 +24,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-static PUBLIC_IP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PUBLIC_IP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -731,6 +731,10 @@ pub struct Launcher {
     pub video_unavailable: Option<String>,
     pub public_ip_cached: Option<String>,
     pub public_ip_fetching: bool,
+    pub lan_refreshed: Instant,
+    pub last_seen_lan_port: u16,
+    pub host_local_open: Option<(u16, Instant, bool)>,
+    pub host_probe_rx: Option<(u16, Receiver<bool>)>,
     pub friend_code: String,
     pub friend_port: String,
     pub friend_state: Option<FriendState>,
@@ -1318,6 +1322,10 @@ impl Launcher {
             video_unavailable: None,
             public_ip_cached: None,
             public_ip_fetching: false,
+            lan_refreshed: Instant::now(),
+            last_seen_lan_port: 0,
+            host_local_open: None,
+            host_probe_rx: None,
             friend_code: String::new(),
             friend_port: init_friend_port.clone(),
             friend_state: None,
@@ -2486,7 +2494,7 @@ impl Launcher {
         }
     }
 
-    /// Public IP for the friend invite code, fetched once and cached.
+    /// Public IP for the friend invite code, fetched through the home interface.
     pub fn public_ip(&mut self, ctx: &egui::Context) -> Option<String> {
         if let Some(ip) = &self.public_ip_cached {
             return Some(ip.clone());
@@ -2497,7 +2505,9 @@ impl Launcher {
             let home = self.lan_ip.clone();
             net::spawn(async move {
                 if let Some(ip) = crate::upnp::public_ip(home).await {
-                    let _ = PUBLIC_IP.set(ip);
+                    if let Ok(mut g) = PUBLIC_IP.lock() {
+                        *g = Some(ip);
+                    }
                 }
                 ctx.request_repaint();
             });
@@ -2507,9 +2517,10 @@ impl Launcher {
                 return Some(wan.clone());
             }
         }
-        let ip = PUBLIC_IP.get().cloned();
+        let ip = PUBLIC_IP.lock().ok().and_then(|g| g.clone());
         if let Some(ip) = &ip {
             self.public_ip_cached = Some(ip.clone());
+            self.public_ip_fetching = false;
         }
         ip
     }
@@ -3183,6 +3194,98 @@ impl Launcher {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if let Some((port, rx)) = &self.host_probe_rx {
+            match rx.try_recv() {
+                Ok(open) => {
+                    self.host_local_open = Some((*port, Instant::now(), open));
+                    self.host_probe_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.host_probe_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        // Refresh LAN IP & public IP when network/VPN state changes.
+        if (self.tab == Tab::Server || self.room.is_some())
+            && self.lan_refreshed.elapsed() >= Duration::from_secs(10)
+        {
+            self.lan_refreshed = Instant::now();
+            let fresh_lan = server::local_ip();
+            if fresh_lan != self.lan_ip {
+                self.lan_ip = fresh_lan;
+                self.public_ip_cached = None;
+                self.public_ip_fetching = false;
+                if let Ok(mut g) = PUBLIC_IP.lock() {
+                    *g = None;
+                }
+            }
+        }
+
+        // Auto-detect Minecraft Open-to-LAN port (`Started serving on <port>`).
+        if !self.shared.is_game_running() {
+            self.last_seen_lan_port = 0;
+        } else {
+            let lan_p = self.shared.game_lan_port.load(Ordering::Relaxed);
+            if lan_p > 0 && lan_p != self.last_seen_lan_port {
+                self.last_seen_lan_port = lan_p;
+                self.cfg.host_port = lan_p;
+                self.host_port_buf = lan_p.to_string();
+                self.friend_port = lan_p.to_string();
+                self.save_cfg();
+                let hosting = self.room.as_ref().map(|r| r.me().host).unwrap_or(false);
+                if let Some(room) = &self.room {
+                    room.update_me(|m| m.port = lan_p);
+                }
+                if hosting {
+                    self.open_router_port(lan_p);
+                }
+                self.host_local_open = Some((lan_p, Instant::now(), true));
+                self.toast(format!("Обнаружен порт мира в сети: {lan_p}"));
+            }
+        }
+
+        let hosting = self.room.as_ref().map(|r| r.me().host).unwrap_or(false);
+        if hosting || self.tab == Tab::Server {
+            let probe_port = self
+                .room
+                .as_ref()
+                .map(|r| r.me().port)
+                .filter(|&p| p > 0)
+                .unwrap_or(self.cfg.host_port);
+            if probe_port > 0
+                && self.host_probe_rx.is_none()
+                && self
+                    .host_local_open
+                    .map(|(p, at, _)| p != probe_port || at.elapsed() >= Duration::from_secs(4))
+                    .unwrap_or(true)
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let lan_ip = self.lan_ip.clone();
+                let ctx_probe = ctx.clone();
+                net::spawn(async move {
+                    let open = tokio::task::spawn_blocking(move || {
+                        use std::net::ToSocketAddrs;
+                        let try_connect = |addr: String| {
+                            addr.to_socket_addrs()
+                                .ok()
+                                .and_then(|mut a| a.next())
+                                .map(|sa| std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(500)).is_ok())
+                                .unwrap_or(false)
+                        };
+                        try_connect(format!("127.0.0.1:{probe_port}"))
+                            || lan_ip
+                                .map(|ip| try_connect(format!("{ip}:{probe_port}")))
+                                .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let _ = tx.send(open);
+                    ctx_probe.request_repaint();
+                });
+                self.host_probe_rx = Some((probe_port, rx));
+            }
+        }
+
         if self.room.is_some() {
             // Public IP / nickname / build may change while in the room.
             let fresh = self.my_presence();
@@ -3196,31 +3299,28 @@ impl Launcher {
                     p.mc = fresh.mc;
                 });
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
+            ctx.request_repaint_after(Duration::from_secs(if hosting { 4 } else { 2 }));
+        } else if self.tab == Tab::Server {
+            ctx.request_repaint_after(Duration::from_secs(4));
         }
     }
 
     /// Joins a friend's server with the active build.
     pub fn join_address(&mut self, addr: &str) {
-        let trimmed = addr.trim();
-        let ok = trimmed
-            .rsplit_once(':')
-            .map(|(ip, port)| !ip.trim().is_empty() && port.trim().parse::<u16>().map(|p| p > 0).unwrap_or(false))
-            .unwrap_or(false);
-        if !ok {
-            let msg = "Неверный адрес: нужен формат IP:порт (например 192.168.1.5:25565)".to_string();
+        let Some(target) = normalize_join_address(addr) else {
+            let msg = "Неверный адрес: нужен IP или IP:порт (например 192.168.1.5:25565)".to_string();
             self.friend_state = Some(FriendState::Err(msg.clone()));
             self.toast(msg);
             return;
-        }
+        };
         if self.shared.is_game_running() {
             let msg = "Игра уже запущена — сначала закрой её".to_string();
             self.friend_state = Some(FriendState::Err(msg.clone()));
             self.toast(msg);
             return;
         }
-        self.friend_state = Some(FriendState::Working(format!("Запускаю игру и подключаюсь к {trimmed}…")));
-        self.play(Some(trimmed.to_string()));
+        self.friend_state = Some(FriendState::Working(format!("Запускаю игру и подключаюсь к {target}…")));
+        self.play(Some(target));
     }
 
     /// Window closes: tell the room we left, close the router port.
@@ -4641,6 +4741,26 @@ impl Launcher {
     }
 }
 
+/// Normalizes friend server address: accepts `IP:port`, `host:port`, or bare `IP`/`host` (`:25565`).
+pub fn normalize_join_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip, port_s)) = trimmed.rsplit_once(':') {
+        let host = ip.trim();
+        let port = port_s.trim().parse::<u16>().ok()?;
+        if host.is_empty() || host.contains(char::is_whitespace) || port == 0 {
+            return None;
+        }
+        Some(format!("{host}:{port}"))
+    } else if !trimmed.contains(char::is_whitespace) {
+        Some(format!("{trimmed}:25565"))
+    } else {
+        None
+    }
+}
+
 impl eframe::App for Launcher {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.effects_dirty {
@@ -4885,5 +5005,21 @@ pub fn java_label(java: &Option<JavaInfo>) -> String {
     match java {
         Some(j) => format!("Java {} · {}-bit", j.version, j.bits),
         None => "Java не найдена".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_join_address;
+
+    #[test]
+    fn normalize_join_address_accepts_bare_ip_and_rejects_garbage() {
+        assert_eq!(normalize_join_address(" 192.168.1.69 ").as_deref(), Some("192.168.1.69:25565"));
+        assert_eq!(normalize_join_address("192.168.1.69 : 51183").as_deref(), Some("192.168.1.69:51183"));
+        assert_eq!(normalize_join_address("play.example.com").as_deref(), Some("play.example.com:25565"));
+        assert_eq!(normalize_join_address(""), None);
+        assert_eq!(normalize_join_address("192.168.1.1:0"), None);
+        assert_eq!(normalize_join_address("192.168.1.1:99999"), None);
+        assert_eq!(normalize_join_address("bad host:25565"), None);
     }
 }

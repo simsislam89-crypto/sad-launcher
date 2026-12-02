@@ -37,6 +37,7 @@ pub struct Shared {
     pub game_running: AtomicBool,
     pub game_stopped_by_user: AtomicBool,
     pub game_pid: AtomicU32,
+    pub game_lan_port: AtomicU16,
     pub game: Mutex<Option<Child>>,
     pub game_log: Mutex<VecDeque<String>>,
     pub game_log_path: Mutex<Option<PathBuf>>,
@@ -68,6 +69,7 @@ impl Shared {
             game_running: AtomicBool::new(false),
             game_stopped_by_user: AtomicBool::new(false),
             game_pid: AtomicU32::new(0),
+            game_lan_port: AtomicU16::new(0),
             game: Mutex::new(None),
             game_log: Mutex::new(VecDeque::new()),
             game_log_path: Mutex::new(None),
@@ -162,6 +164,7 @@ impl Shared {
     }
 
     pub fn start_game_log(&self, path: PathBuf) {
+        self.game_lan_port.store(0, Ordering::Relaxed);
         if let Ok(mut guard) = self.game_log_path.lock() {
             *guard = Some(path);
         }
@@ -176,6 +179,9 @@ impl Shared {
 
     pub fn push_game(&self, line: impl Into<String>) {
         let line = line.into();
+        if let Some(port) = parse_lan_port(&line) {
+            self.game_lan_port.store(port, Ordering::Relaxed);
+        }
         if let Ok(mut log) = self.game_log.lock() {
             log.push_back(line.clone());
             while log.len() > 600 {
@@ -307,5 +313,41 @@ impl Shared {
             .lock()
             .map(|l| l.iter().rev().take(n).cloned().rev().collect())
             .unwrap_or_default()
+    }
+}
+
+/// Extracts a non-zero TCP port from Minecraft's LAN hosting log lines
+/// (`Started serving on <port>` or `Local game hosted on port <port>`).
+pub fn parse_lan_port(line: &str) -> Option<u16> {
+    for marker in ["Started serving on ", "Local game hosted on port "] {
+        if let Some(rest) = line.split(marker).nth(1) {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                if port > 0 {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_lan_port;
+
+    #[test]
+    fn parse_lan_port_reads_minecraft_lan_messages() {
+        assert_eq!(
+            parse_lan_port("[14:45:16] [Render thread/INFO] [minecraft/IntegratedServer]: Started serving on 51183"),
+            Some(51183)
+        );
+        assert_eq!(parse_lan_port("Local game hosted on port 25565"), Some(25565));
+        assert_eq!(parse_lan_port("Started serving on 0"), None);
+        assert_eq!(parse_lan_port("random log line"), None);
     }
 }

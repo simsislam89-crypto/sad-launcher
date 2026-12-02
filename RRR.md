@@ -1,8 +1,23 @@
 # RRR.md — полная история проекта Sad Launcher (бывш. LLM Launcher Madrid)
 
-> Файл для мгновенного входа нейросети в контекст. Обновлён: 2026-11-21, версия лаунчера 0.7.9. Протокол задач: /allskill (.claude/skills/allskill), список скиллов: SKILLS.md.
+> Файл для мгновенного входа нейросети в контекст. Обновлён: 2026-12-02, версия лаунчера 0.7.12. Протокол задач: `/allskill` (`.agent/skills/allskill/SKILL.md`), подключение к `123`: `.agents/agent-connect.json`.
 > Язык проекта — ТОЛЬКО Rust (требование владельца).
 > Проект: `D:\working WIN\LLM launcher` (Windows 11, Git Bash, Rust toolchain x86_64-pc-windows-gnu).
+
+## Обновление 2026-12-02 — v0.7.12: фикс «игры в одной сети» при VPN, ошибка «Invalid session» в Открыть для сети и подключение к `123`
+
+- **Что просили:** починить «игру с другом по одной сети» (не открывалась сеть и выдавало ошибку), подключить проект к студии `123` (`D:\working WIN\123`) и исправить ошибку со скриншота (`Failed to log in: Invalid session`) при входе в открытый для сети мир.
+- **Подключение к `123`:** скопированы и подключены ресурсы `D:\working WIN\123\.agents\` в `.agents/` и `.agent/` (11 субагентов, 7 плагинов, 10 правил + `allskill`, 51 скилл из `123` в дополнение к локальным — итого 82 папки скиллов, `mcp_config.json`, `agent-connect.json`, `agents-registry.json`, `skills-registry.json`) без затирания `AGENTS.md`, `RRR.md` и `allskill`; в `AGENTS.md` и `allskill.md` записан пункт про `123.exe`.
+- **Почему «одна сеть» не работала и что исправлено:**
+  1. **VPN TUN перехватывал домашний IP (`src/win.rs`, `src/upnp.rs`):** на ПК с активным `happ-tun` (`sing-tun Tunnel`, `172.18.0.1/30`, gateway `172.18.0.2`, metric `0`) старый `default_routes` выбирал `172.18.0.1` вместо Wi-Fi `192.168.1.69/24` (`metric 45`). Добавлены `MibIfRow` + `GetIfEntry` (проверено `size_of == 860`), `route_candidates()`, `is_virtual_or_vpn_descr()` и `pick_home_route()` (приоритет физическим Wi-Fi/Ethernet `if_type == 71 || 6` с маской `<= /29`), а также `set_multicast_if` (`IP_MULTICAST_IF`), unicast SSDP на шлюз и привязка HTTP/SOAP-клиента UPnP к LAN-интерфейсу (`lan_client`).
+  2. **Ошибка UPnP пугала в LAN и скрывала реальное состояние (`src/views/server.rs`, `src/shared.rs`, `src/app.rs`, `src/launch.rs`):** когда на роутере отключён UPnP (как на `MGTS_GPON5`), красный статус `UPnP <port>: роутер не ответил по UPnP` показывался даже при открытом в локальной сети порте. Теперь `poll_room` каждые 10с перечитывает `lan_ip`/`PUBLIC_IP` (сбрасывает кэш при переключении VPN), автоопределяет порт открытого мира по логам `Started serving on <port>` / `Local game hosted on port <port>` (`parse_lan_port`) и проверяет реальную локальную доступность TCP-порта; полоса статуса показывает зелёный `Открыт в одной сети (<ip>:<port>)` при работающем локальном порте.
+  3. **Вход к другу по одной сети при VPN (`src/room.rs`, `src/app.rs`):** `same_lan_subnet` и `probe_host` определяют общую подсеть `/24` и параллельно проверяют LAN-адрес, даже если у хоста включён VPN (`public != my_public`); ключ кэша включает IP и порт (смена порта сразу сбрасывает старый `Closed`); `normalize_join_address` разрешает вводить голый IP без `:25565`.
+- **Фикс ошибки со скриншота (`Failed to log in: Invalid session`) в `src/session.rs` и `src/launch.rs`:**
+  - При «Открыть для сети» ванильный встроенный сервер по умолчанию включает проверку сессии Mojang (`online-mode`), и оффлайн-клиент друга падал на `joinServer` / `hasJoinedServer`.
+  - Написан локальный loopback HTTP/1.1 сервер `src/session.rs` на `127.0.0.1:0` (`POST /session/minecraft/join` -> `204`, `GET /session/minecraft/hasJoined` -> JSON с оффлайн-UUID `offline_uuid(username)`, `GET /session/minecraft/profile/...` -> `204`, `GET /discovery` для `authlib 10.x` / MC 26.x). В `launch::build_args` добавлены системные свойства JVM `-Dminecraft.api.{auth,account,session,services,discovery}.host`.
+- **Грабли и честное разделение проверок:**
+  - *Живые проверки на машине:* `route_candidates_reads_real_adapters` подтвердил `192.168.1.69/24 (type=71, Killer Wi-Fi 6E)` и фильтрацию `172.18.0.1/30 (type=53, sing-tun Tunnel)`; `upnp::live::router_answers_discovery` вернул `lan=Some("192.168.1.69")`; реальный `TcpListener` + `TcpClient` на `192.168.1.69:61241` подключился с активным `happ-tun`; `two_launchers_meet_through_the_relay` прошёл через реальный `ntfy.sh` за `2.10 с`. Сборка `make-dist.sh` для `0.7.12` (проверяем после завершения).
+  - *Не запускалось вживую:* во время проверки по `tasklist` был запущен `RobloxPlayerBeta.exe` (PID 22908), поэтому окно `Sad Launcher.exe` (`MADRID_DEV_SHOT`) и живое окно Minecraft ради скриншотов и живого мультиплеера между двумя ПК не открывались, чтобы не перехватывать фокус. Работа `session.rs` подтверждена автотестом по реальному TCP/HTTP с разбором кириллицы/JSON и разбором constant pool `authlib-4.0.43.jar` / `authlib-10.0.77.jar`, но не живой игровой сессией с двумя физическими ПК.
 
 ## Что это
 

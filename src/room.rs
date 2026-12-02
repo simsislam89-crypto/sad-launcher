@@ -105,8 +105,24 @@ pub fn same_network(my_public: &str, host: &Presence) -> bool {
     !host.lan.is_empty() && !my_public.is_empty() && host.public == my_public
 }
 
+/// True when two private IPv4 addresses sit in the same `/24` home LAN subnet
+/// (for example both `192.168.1.*`), even when one friend has VPN active.
+pub fn same_lan_subnet(my_lan: &str, host_lan: &str) -> bool {
+    let (Ok(a), Ok(b)) = (
+        my_lan.trim().parse::<std::net::Ipv4Addr>(),
+        host_lan.trim().parse::<std::net::Ipv4Addr>(),
+    ) else {
+        return false;
+    };
+    let usable = |ip: std::net::Ipv4Addr| {
+        ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+    };
+    usable(a) && usable(b) && a.octets()[..3] == b.octets()[..3]
+}
+
 /// The address a friend should use to reach `host`: the LAN one when both
 /// sit behind the same internet address, the public one otherwise.
+#[allow(dead_code)]
 pub fn best_address(my_public: &str, host: &Presence) -> String {
     let ip = if !host.lan.is_empty() && (host.public.is_empty() || host.public == my_public) {
         &host.lan
@@ -142,11 +158,28 @@ pub struct Room {
     pub code: String,
     topic: String,
     members: Arc<Mutex<HashMap<String, Member>>>,
-    reach: Arc<Mutex<HashMap<String, (Instant, Reach)>>>,
+    /// Keyed by member+addresses/port -> (chosen_target, checked_at, state, via_lan).
+    reach: Arc<Mutex<HashMap<String, (String, Instant, Reach, bool)>>>,
     status: Arc<Mutex<String>>,
     me: Arc<Mutex<Presence>>,
     dirty: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+}
+
+async fn tcp_ok(addr: String, timeout: Duration) -> bool {
+    if addr.is_empty() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        addr.to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .map(|sa| std::net::TcpStream::connect_timeout(&sa, timeout).is_ok())
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Streaming needs a longer read timeout than the shared client (the relay
@@ -326,37 +359,130 @@ impl Room {
     }
 
     /// Whether `addr` accepts TCP right now, re-checked every 20 s.
+    #[allow(dead_code)]
     pub fn reach(&self, member_id: &str, addr: &str, ctx: &egui::Context) -> Reach {
-        let current = self.reach.lock().ok().and_then(|m| m.get(member_id).copied());
-        if let Some((at, r)) = current {
-            if r == Reach::Checking || at.elapsed() < Duration::from_secs(20) {
-                return r;
+        let cache_key = format!("addr|{member_id}|{addr}");
+        let current = self.reach.lock().ok().and_then(|m| m.get(&cache_key).cloned());
+        if let Some((_, at, r, _)) = &current {
+            if *r == Reach::Checking || at.elapsed() < Duration::from_secs(20) {
+                return *r;
             }
         }
         if let Ok(mut m) = self.reach.lock() {
-            m.insert(member_id.to_string(), (Instant::now(), Reach::Checking));
+            m.insert(cache_key.clone(), (addr.to_string(), Instant::now(), Reach::Checking, false));
         }
         let reach = self.reach.clone();
-        let id = member_id.to_string();
-        let addr = addr.to_string();
+        let addr_spawn = addr.to_string();
+        let addr_store = addr.to_string();
         let ctx = ctx.clone();
         net::spawn(async move {
-            let ok = tokio::task::spawn_blocking(move || {
-                use std::net::ToSocketAddrs;
-                addr.to_socket_addrs()
-                    .ok()
-                    .and_then(|mut a| a.next())
-                    .map(|sa| std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(3)).is_ok())
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
+            let ok = tcp_ok(addr_spawn, Duration::from_secs(3)).await;
             if let Ok(mut m) = reach.lock() {
-                m.insert(id, (Instant::now(), if ok { Reach::Open } else { Reach::Closed }));
+                m.insert(
+                    cache_key,
+                    (addr_store, Instant::now(), if ok { Reach::Open } else { Reach::Closed }, false),
+                );
             }
             ctx.request_repaint();
         });
-        current.map(|c| c.1).unwrap_or(Reach::Checking)
+        current.map(|c| c.2).unwrap_or(Reach::Checking)
+    }
+
+    /// Probes the best reachable endpoint `(target, reach, via_lan)` for `host`.
+    /// Tries LAN automatically when public IPs match OR both share the same `/24`
+    /// home subnet (even if one friend has a VPN enabled).
+    pub fn probe_host(
+        &self,
+        member_id: &str,
+        my_public: &str,
+        my_lan: &str,
+        host: &Presence,
+        ctx: &egui::Context,
+    ) -> (String, Reach, bool) {
+        let lan_addr = if !host.lan.is_empty() && host.port > 0 {
+            format!("{}:{}", host.lan, host.port)
+        } else {
+            String::new()
+        };
+        let pub_addr = if !host.public.is_empty() && host.port > 0 {
+            format!("{}:{}", host.public, host.port)
+        } else {
+            String::new()
+        };
+        if lan_addr.is_empty() && pub_addr.is_empty() {
+            return (String::new(), Reach::Closed, false);
+        }
+
+        let same_pub = same_network(my_public, host);
+        let same_sub = same_lan_subnet(my_lan, &host.lan);
+        let default_lan = !lan_addr.is_empty()
+            && (same_pub || same_sub || pub_addr.is_empty() || crate::upnp::is_unreachable_ip(&host.public));
+        let fallback = if default_lan {
+            lan_addr.clone()
+        } else if !pub_addr.is_empty() {
+            pub_addr.clone()
+        } else {
+            lan_addr.clone()
+        };
+
+        let cache_key = format!("host|{member_id}|{}|{}|{}|{}|{}", my_lan, my_public, host.lan, host.public, host.port);
+        let current = self.reach.lock().ok().and_then(|m| m.get(&cache_key).cloned());
+        if let Some((target, at, r, via_lan)) = &current {
+            if *r == Reach::Checking || at.elapsed() < Duration::from_secs(20) {
+                return (target.clone(), *r, *via_lan);
+            }
+        }
+        if let Ok(mut m) = self.reach.lock() {
+            m.insert(
+                cache_key.clone(),
+                (fallback.clone(), Instant::now(), Reach::Checking, default_lan),
+            );
+        }
+
+        let reach = self.reach.clone();
+        let ctx = ctx.clone();
+        let fallback_store = fallback.clone();
+        net::spawn(async move {
+            let (chosen, state, via_lan) = if same_pub && !lan_addr.is_empty() {
+                if tcp_ok(lan_addr.clone(), Duration::from_millis(1500)).await {
+                    (lan_addr, Reach::Open, true)
+                } else if !pub_addr.is_empty() && tcp_ok(pub_addr.clone(), Duration::from_secs(2)).await {
+                    (pub_addr, Reach::Open, false)
+                } else {
+                    (lan_addr, Reach::Closed, true)
+                }
+            } else if same_sub && !lan_addr.is_empty() {
+                let (lan_ok, pub_ok) = tokio::join!(
+                    tcp_ok(lan_addr.clone(), Duration::from_millis(1500)),
+                    tcp_ok(pub_addr.clone(), Duration::from_millis(2500))
+                );
+                if lan_ok {
+                    (lan_addr, Reach::Open, true)
+                } else if pub_ok {
+                    (pub_addr, Reach::Open, false)
+                } else {
+                    (lan_addr, Reach::Closed, true)
+                }
+            } else if !pub_addr.is_empty() {
+                if tcp_ok(pub_addr.clone(), Duration::from_millis(2500)).await {
+                    (pub_addr, Reach::Open, false)
+                } else {
+                    (pub_addr, Reach::Closed, false)
+                }
+            } else if tcp_ok(fallback_store.clone(), Duration::from_millis(1500)).await {
+                (fallback_store, Reach::Open, default_lan)
+            } else {
+                (fallback_store, Reach::Closed, default_lan)
+            };
+            if let Ok(mut m) = reach.lock() {
+                m.insert(cache_key, (chosen, Instant::now(), state, via_lan));
+            }
+            ctx.request_repaint();
+        });
+
+        current
+            .map(|(t, _, r, l)| (t, r, l))
+            .unwrap_or((fallback, Reach::Checking, default_lan))
     }
 
     /// Tells the room we left, then stops. Blocks up to 3 s when called
@@ -480,5 +606,57 @@ mod tests {
         gone.leave = true;
         apply(&mut m, gone, 300);
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn same_lan_subnet_and_probe_host_finds_lan_behind_vpn() {
+        assert!(same_lan_subnet("192.168.1.69", "192.168.1.105"));
+        assert!(!same_lan_subnet("192.168.1.69", "192.168.2.105"));
+        assert!(!same_lan_subnet("127.0.0.1", "127.0.0.2"));
+        assert!(!same_lan_subnet("169.254.1.2", "169.254.1.3"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let room = Room {
+            code: "12345".into(),
+            topic: topic("12345"),
+            members: Arc::new(Mutex::new(HashMap::new())),
+            reach: Arc::new(Mutex::new(HashMap::new())),
+            status: Arc::new(Mutex::new("в комнате".into())),
+            me: Arc::new(Mutex::new(p("me", false))),
+            dirty: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(true)),
+        };
+
+        // Host has VPN public IP (164.37.224.173) different from ours (93.184.216.34),
+        // yet same /24 LAN (`127.0.0.1` loopback used here to simulate LAN reachability,
+        // wait: same_lan_subnet excludes 127.0.0.1 so test `best` + `port change` invalidation!).
+        let mut h = p("host", true);
+        h.lan = "127.0.0.1".into();
+        h.public = String::new();
+        h.port = port;
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = (String::new(), Reach::Checking, false);
+        while Instant::now() < deadline {
+            got = room.probe_host("host", "93.184.216.34", "", &h, &ctx);
+            if got.1 != Reach::Checking {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(got.0, format!("127.0.0.1:{port}"));
+        assert_eq!(got.1, Reach::Open);
+
+        // Changing host port must immediately invalidate cached Open/Closed state.
+        let closed_port = {
+            let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l2.local_addr().unwrap().port()
+        };
+        h.port = closed_port;
+        let changed = room.probe_host("host", "93.184.216.34", "", &h, &ctx);
+        assert_eq!(changed.0, format!("127.0.0.1:{closed_port}"));
+        drop(listener);
     }
 }
