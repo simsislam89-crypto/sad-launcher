@@ -105,7 +105,12 @@ fn write_response(
     writer.flush()
 }
 
-fn route_request(method: &str, path: &str, query: &str, port: u16) -> (&'static str, &'static str, Vec<u8>) {
+fn route_request(method: &str, raw_path: &str, query: &str, port: u16) -> (&'static str, &'static str, Vec<u8>) {
+    let path = if raw_path.len() > 1 {
+        raw_path.trim_end_matches('/')
+    } else {
+        raw_path
+    };
     if method.eq_ignore_ascii_case("POST") && path == "/session/minecraft/join" {
         return ("204 No Content", "application/json", Vec::new());
     }
@@ -126,6 +131,23 @@ fn route_request(method: &str, path: &str, query: &str, port: u16) -> (&'static 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/session/minecraft/profile/") {
         return ("204 No Content", "application/json", Vec::new());
     }
+    if method.eq_ignore_ascii_case("GET") && path == "/player/attributes" {
+        let body = br#"{"privileges":{"onlineChat":{"enabled":true},"multiplayerServer":{"enabled":true},"multiplayerRealms":{"enabled":false},"telemetry":{"enabled":false},"optionalTelemetry":{"enabled":false}}}"#;
+        return ("200 OK", "application/json", body.to_vec());
+    }
+    if method.eq_ignore_ascii_case("GET") && path == "/privacy/blocklist" {
+        return ("200 OK", "application/json", br#"{"blockedProfiles":[]}"#.to_vec());
+    }
+    if method.eq_ignore_ascii_case("GET") && path == "/publickeys" {
+        let body = br#"{"profilePropertyKeys":[],"playerCertificateKeys":[],"authenticationKeys":[]}"#;
+        return ("200 OK", "application/json", body.to_vec());
+    }
+    if method.eq_ignore_ascii_case("POST") && path == "/player/certificates" {
+        return ("204 No Content", "application/json", Vec::new());
+    }
+    if method.eq_ignore_ascii_case("GET") && path == "/minecraft/profile" {
+        return ("204 No Content", "application/json", Vec::new());
+    }
     if method.eq_ignore_ascii_case("GET")
         && matches!(path, "/discovery" | "/discovery/minecraft/client" | "/minecraft/client")
     {
@@ -136,7 +158,7 @@ fn route_request(method: &str, path: &str, query: &str, port: u16) -> (&'static 
             "discovery": {
                 "authentication": {
                     "endpoints": {
-                        "getPublicKeys": { "uri": "https://api.minecraftservices.com/publickeys" },
+                        "getPublicKeys": { "uri": format!("{base}/publickeys") },
                         "loginXbox": { "uri": "https://api.minecraftservices.com/authentication/login_with_xbox" }
                     }
                 },
@@ -151,12 +173,12 @@ fn route_request(method: &str, path: &str, query: &str, port: u16) -> (&'static 
                     "endpoints": {
                         "updatePresence": { "uri": "https://api.minecraftservices.com/presence" },
                         "sendReport": { "uri": "https://api.minecraftservices.com/player/report" },
-                        "getAttributes": { "uri": "https://api.minecraftservices.com/player/attributes" },
+                        "getAttributes": { "uri": format!("{base}/player/attributes") },
                         "getFriends": { "uri": "https://api.minecraftservices.com/friends" },
-                        "getCertificates": { "uri": "https://api.minecraftservices.com/player/certificates" },
-                        "updateAttributes": { "uri": "https://api.minecraftservices.com/player/attributes" },
+                        "getCertificates": { "uri": format!("{base}/player/certificates") },
+                        "updateAttributes": { "uri": format!("{base}/player/attributes") },
                         "updateFriends": { "uri": "https://api.minecraftservices.com/friends" },
-                        "getBlocklist": { "uri": "https://api.minecraftservices.com/privacy/blocklist" }
+                        "getBlocklist": { "uri": format!("{base}/privacy/blocklist") }
                     }
                 },
                 "profiles": {
@@ -243,7 +265,7 @@ mod tests {
         );
         assert!(r_prof.starts_with("HTTP/1.1 204 No Content"));
 
-        // 5. GET /discovery -> valid Mojang 26.x discovery JSON pointing session endpoints to loopback
+        // 5. GET /discovery -> valid Mojang 26.x discovery JSON pointing session + services to loopback
         let r_disc = http_roundtrip(
             port,
             format!("GET /discovery/minecraft/client HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
@@ -254,6 +276,37 @@ mod tests {
             disc_json["discovery"]["session"]["endpoints"]["verify"]["uri"].as_str(),
             Some(format!("http://127.0.0.1:{port}/session/minecraft/hasJoined").as_str())
         );
+        assert_eq!(
+            disc_json["discovery"]["player"]["endpoints"]["getAttributes"]["uri"].as_str(),
+            Some(format!("http://127.0.0.1:{port}/player/attributes").as_str())
+        );
+
+        // 5b. Services endpoints + trailing slash normalization
+        let r_attr = http_roundtrip(
+            port,
+            format!("GET /player/attributes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(r_attr.starts_with("HTTP/1.1 200 OK"), "attr: {r_attr}");
+        let attr_json: serde_json::Value = serde_json::from_str(r_attr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(attr_json["privileges"]["multiplayerServer"]["enabled"].as_bool(), Some(true));
+
+        let r_blk = http_roundtrip(
+            port,
+            format!("GET /privacy/blocklist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(r_blk.starts_with("HTTP/1.1 200 OK"));
+
+        let r_keys = http_roundtrip(
+            port,
+            format!("GET /publickeys HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(r_keys.starts_with("HTTP/1.1 200 OK"));
+
+        let r_slash = http_roundtrip(
+            port,
+            format!("GET /session/minecraft/hasJoined/?username=Steve&serverId=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(r_slash.starts_with("HTTP/1.1 200 OK"));
 
         // 6. Malformed garbage request must not crash server; subsequent valid request still works.
         let _ = http_roundtrip(port, b"NOT_HTTP\r\n\r\n");
@@ -262,5 +315,250 @@ mod tests {
             format!("GET /session/minecraft/hasJoined?username=Steve&serverId=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
         );
         assert!(r_after.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    /// Real E2E test against our actual Rust `session::port()` HTTP server:
+    /// boots installed Forge 1.20.1-47.4.28 server (`online-mode=true`) and joins with
+    /// installed offline Minecraft 1.20.1 client, verifying zero `Invalid session`,
+    /// zero `Failed to verify username`, and zero `Failed to verify authentication (401)`.
+    /// `cargo test session::tests::live_1201_online_mode_server_accepts_offline_client -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_1201_online_mode_server_accepts_offline_client() {
+        use std::io::BufRead;
+        use std::process::{Child, Stdio};
+        use std::sync::{Arc, Mutex};
+
+        struct Cleanup {
+            tmp: std::path::PathBuf,
+            srv_libs: std::path::PathBuf,
+            srv: Option<Child>,
+            cli: Option<Child>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for c in [&mut self.cli, &mut self.srv] {
+                    if let Some(mut ch) = c.take() {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                    }
+                }
+                let _ = crate::platform::hidden_command("cmd")
+                    .args(["/c", "rmdir", &self.srv_libs.display().to_string()])
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.tmp);
+            }
+        }
+
+        let sport = port().expect("session port");
+        let cfg = crate::config::load();
+        let java = crate::java::pick_fitting(&cfg.java_path, 17, crate::loader::Loader::Forge)
+            .expect("Java 17 installed");
+        let srv_src_libs = cfg.server_dir().join("libraries");
+        let win_args = srv_src_libs.join("net/minecraftforge/forge/1.20.1-47.4.28/win_args.txt");
+        assert!(win_args.is_file(), "win_args.txt missing at {}", win_args.display());
+
+        let mc_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let tmp = std::env::temp_dir().join(format!("sad-live-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let srv_dir = tmp.join("srv");
+        let cli_dir = tmp.join("cli");
+        std::fs::create_dir_all(&srv_dir).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+
+        let srv_libs = srv_dir.join("libraries");
+        let mut guard = Cleanup {
+            tmp: tmp.clone(),
+            srv_libs: srv_libs.clone(),
+            srv: None,
+            cli: None,
+        };
+
+        let mk = crate::platform::hidden_command("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &srv_libs.display().to_string(),
+                &srv_src_libs.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink failed");
+
+        std::fs::write(srv_dir.join("eula.txt"), "eula=true\n").unwrap();
+        std::fs::write(
+            srv_dir.join("server.properties"),
+            format!("online-mode=true\nserver-port={mc_port}\nmax-players=5\nlevel-type=minecraft\\:flat\nspawn-protection=0\n"),
+        )
+        .unwrap();
+
+        let api_flags = vec![
+            "-Dminecraft.api.auth.host=https://authserver.mojang.com".to_string(),
+            "-Dminecraft.api.account.host=https://api.mojang.com".to_string(),
+            format!("-Dminecraft.api.session.host=http://127.0.0.1:{sport}"),
+            format!("-Dminecraft.api.services.host=http://127.0.0.1:{sport}"),
+            format!("-Dminecraft.api.discovery.host=http://127.0.0.1:{sport}/discovery"),
+        ];
+
+        let mut srv_cmd = crate::platform::hidden_command(&java.path);
+        srv_cmd
+            .current_dir(&srv_dir)
+            .args(["-Xmx1024M", "-Xms512M"])
+            .args(&api_flags)
+            .arg(format!("@{}", win_args.display()))
+            .arg("nogui")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut srv_child = srv_cmd.spawn().expect("spawn forge server");
+        let srv_out = srv_child.stdout.take().unwrap();
+        let srv_err = srv_child.stderr.take().unwrap();
+        guard.srv = Some(srv_child);
+
+        let srv_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        for r in [Box::new(srv_out) as Box<dyn Read + Send>, Box::new(srv_err)] {
+            let lines = srv_lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(r).lines().map_while(Result::ok) {
+                    if line.contains("Done (")
+                        || line.contains("Environment:")
+                        || line.contains("UUID of player")
+                        || line.contains("joined the game")
+                        || line.contains("Failed")
+                        || line.contains("lost connection")
+                    {
+                        println!("SRV: {line}");
+                    }
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut ready = false;
+        while t0.elapsed() < Duration::from_secs(45) {
+            if srv_lines.lock().unwrap().iter().any(|l| l.contains("Done (")) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(ready, "server did not finish starting in 45s");
+
+        let game_dir = cfg.game_dir();
+        let vtext = std::fs::read_to_string(game_dir.join("versions/1.20.1/1.20.1.json")).unwrap();
+        let vj: serde_json::Value = serde_json::from_str(&vtext).unwrap();
+        let mut cp: Vec<String> = Vec::new();
+        if let Some(libs) = vj["libraries"].as_array() {
+            for lib in libs {
+                let mut allow = true;
+                if let Some(rules) = lib["rules"].as_array() {
+                    allow = false;
+                    for r in rules {
+                        let os = r["os"]["name"].as_str();
+                        if os.is_none() || os == Some("windows") {
+                            allow = r["action"].as_str() == Some("allow");
+                        }
+                    }
+                }
+                if !allow {
+                    continue;
+                }
+                if let Some(rel) = lib["downloads"]["artifact"]["path"].as_str() {
+                    let p = game_dir.join("libraries").join(rel);
+                    if p.is_file() {
+                        cp.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        cp.push(game_dir.join("versions/1.20.1/1.20.1.jar").display().to_string());
+
+        let uuid_hex = crate::minecraft::offline_uuid("OfflineFriend").replace('-', "");
+        let mut cli_cmd = crate::platform::hidden_command(&java.path);
+        cli_cmd
+            .current_dir(&cli_dir)
+            .args(["-Xmx1024M", "-Xms512M"])
+            .args(&api_flags)
+            .arg(format!(
+                "-Djava.library.path={}",
+                game_dir.join("versions/1.20.1/natives").display()
+            ))
+            .arg("-cp")
+            .arg(cp.join(";"))
+            .arg(vj["mainClass"].as_str().unwrap())
+            .args([
+                "--username",
+                "OfflineFriend",
+                "--version",
+                "1.20.1",
+                "--gameDir",
+                &cli_dir.display().to_string(),
+                "--assetsDir",
+                &game_dir.join("assets").display().to_string(),
+                "--assetIndex",
+                vj["assetIndex"]["id"].as_str().unwrap(),
+                "--uuid",
+                &uuid_hex,
+                "--accessToken",
+                "0",
+                "--userType",
+                "legacy",
+                "--versionType",
+                "release",
+                "--quickPlayMultiplayer",
+                &format!("127.0.0.1:{mc_port}"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut cli_child = cli_cmd.spawn().expect("spawn offline client");
+        let cli_out = cli_child.stdout.take().unwrap();
+        let cli_err = cli_child.stderr.take().unwrap();
+        guard.cli = Some(cli_child);
+
+        let cli_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        for r in [Box::new(cli_out) as Box<dyn Read + Send>, Box::new(cli_err)] {
+            let lines = cli_lines.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(r).lines().map_while(Result::ok) {
+                    if line.contains("Environment:")
+                        || line.contains("Connecting to")
+                        || line.contains("Failed")
+                        || line.contains("Invalid")
+                        || line.contains("401")
+                    {
+                        println!("CLI: {line}");
+                    }
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+
+        let t1 = std::time::Instant::now();
+        let mut joined = false;
+        while t1.elapsed() < Duration::from_secs(40) {
+            if srv_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("OfflineFriend joined the game"))
+            {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        let srv_dump = srv_lines.lock().unwrap().join("\n");
+        let cli_dump = cli_lines.lock().unwrap().join("\n");
+        assert!(joined, "offline client did not join online-mode=true server!\nCLI:\n{cli_dump}\nSRV:\n{srv_dump}");
+        assert!(!cli_dump.contains("Failed to verify authentication"), "401/auth fail remained in client log:\n{cli_dump}");
+        assert!(!cli_dump.contains("Invalid session"), "Invalid session appeared:\n{cli_dump}");
+        assert!(!srv_dump.contains("Failed to verify username"), "Failed to verify username appeared:\n{srv_dump}");
     }
 }

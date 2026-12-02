@@ -801,6 +801,13 @@ impl Launcher {
                 },
             );
 
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Для «Открыть для сети» оба игрока должны быть на Sad Launcher 0.7.13+ (после обновления перезапустите игру)")
+                    .font(theme::mono(9.5))
+                    .color(skin.faint()),
+            );
+
             // ---------------------------------------- ПОЛОСА 5: Живые процессы и ошибки (красный / зелёный)
             if let Some(st) = &self.friend_state {
                 ui.add_space(8.0);

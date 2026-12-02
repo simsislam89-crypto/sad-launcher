@@ -1,8 +1,23 @@
 # RRR.md — полная история проекта Sad Launcher (бывш. LLM Launcher Madrid)
 
-> Файл для мгновенного входа нейросети в контекст. Обновлён: 2026-12-02, версия лаунчера 0.7.12. Протокол задач: `/allskill` (`.agent/skills/allskill/SKILL.md`), подключение к `123`: `.agents/agent-connect.json`.
+> Файл для мгновенного входа нейросети в контекст. Обновлён: 2026-12-02, версия лаунчера 0.7.13. Протокол задач: `/allskill` (`.agent/skills/allskill/SKILL.md`), подключение к `123`: `.agents/agent-connect.json`.
 > Язык проекта — ТОЛЬКО Rust (требование владельца).
 > Проект: `D:\working WIN\LLM launcher` (Windows 11, Git Bash, Rust toolchain x86_64-pc-windows-gnu).
+
+## Обновление 2026-12-02 — v0.7.13: живой E2E-тест 1.20.1, полный `services.host` и синхронизация Botkeep `version.json`
+
+- **Что показало расследование ошибки `Failed to verify username!` со скриншота:**
+  - По `debug.log` (15:16:02 / 15:17:14) клиент на этом ПК уже работал на v0.7.12 (`sessionHost='http://127.0.0.1:56268'`), подключался к `192.168.1.69:54176` (`porthole.exe`) и успешно проходил клиентский `/join` (`Invalid session` исчез).
+  - Ошибку `Failed to verify username!` возвращал удалённый **хост** (ПК друга за `porthole`), потому что там ещё стояла старая версия лаунчера/другой лаунчер и ходила в настоящий Mojang `/hasJoined`. Плюс на `https://rkt5jy.bot-keep.xyz/version.json` отдавалась устаревшая `0.7.2` (`eroot-store/launcher_site/version.json` застрял на `0.7.10`), из-за чего друзья без VPN не видели автообновление.
+- **Что исправлено:**
+  - `src/session.rs`: нормализация `/` в конце путей и добавление оффлайн-ответов `services.host` (`/player/attributes`, `/privacy/blocklist`, `/publickeys`, `/player/certificates`, `/minecraft/profile` + `/discovery`), чтобы убрать клиентские `401 Failed to verify authentication` и гарантировать активный мультиплеер на любой сборке.
+  - `src/launch.rs`: `-Dminecraft.api.services.host=http://127.0.0.1:{session_port}`.
+  - `src/views/server.rs`: добавлена строка-подсказка, что для «Открыть для сети» оба игрока должны быть на `Sad Launcher 0.7.13+` (с перезапуском игры после обновления).
+  - `D:\working WIN\eroot-store\launcher_site\version.json`: синхронизирован до `0.7.13` (прогнан `python -m pytest tests/test_launcher_host.py` — 6/6, закоммичен и отправлен в `eroot-store`).
+- **Что проверено вживую и автотестами:**
+  - *Живой E2E-тест на настоящем Minecraft:* `cargo test session::tests::live_1201_online_mode_server_accepts_offline_client -- --ignored --nocapture` — реальный Forge `1.20.1-47.4.28` сервер (`online-mode=true`) и реальный оффлайн-клиент `1.20.1` через наш `crate::session::port()` подключились (`OfflineFriend joined the game`, 24.26 с), 0 `401`, 0 `Invalid session`, 0 `Failed to verify username`.
+  - *Живые скриншоты v0.7.13 (`MADRID_SECOND_INSTANCE=1` + `MADRID_DEV_SHOT`):* осмотрены глазами `server` и `play` — `Сеть: 192.168.1.69:25565`, `Интернет: 46.138.87.69:25565` (вместо VPN), интерфейс без наложений и мерцания.
+  - *Автотесты:* `cargo check`, `cargo check --tests`, `cargo check -p xtask` (0 ошибок/предупреждений), `cargo test --workspace` (113 + 5 + 2 = 120 passed, 0 failed).
 
 ## Обновление 2026-12-02 — v0.7.12: фикс «игры в одной сети» при VPN, ошибка «Invalid session» в Открыть для сети и подключение к `123`
 

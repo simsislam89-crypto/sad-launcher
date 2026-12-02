@@ -570,7 +570,7 @@ fn build_args(
             "-Dminecraft.api.auth.host=https://authserver.mojang.com".into(),
             "-Dminecraft.api.account.host=https://api.mojang.com".into(),
             format!("-Dminecraft.api.session.host=http://127.0.0.1:{session_port}"),
-            "-Dminecraft.api.services.host=https://api.minecraftservices.com".into(),
+            format!("-Dminecraft.api.services.host=http://127.0.0.1:{session_port}"),
             format!("-Dminecraft.api.discovery.host=http://127.0.0.1:{session_port}/discovery"),
         ]);
     }
@@ -1668,6 +1668,7 @@ x = 1
         assert!(args.iter().any(|a| a.starts_with("-Djava.library.path=")));
         assert!(args.iter().any(|a| a == "-cp"));
         assert!(args.iter().any(|a| a.starts_with("-Dminecraft.api.session.host=http://127.0.0.1:")));
+        assert!(args.iter().any(|a| a.starts_with("-Dminecraft.api.services.host=http://127.0.0.1:")));
         assert!(args.iter().any(|a| a.starts_with("-Dminecraft.api.discovery.host=http://127.0.0.1:")));
         let _ = std::fs::remove_dir_all(&game);
     }
