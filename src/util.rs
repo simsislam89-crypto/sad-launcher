@@ -580,6 +580,8 @@ const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 #[cfg(windows)]
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+#[cfg(windows)]
+const DWMWA_BORDER_COLOR: u32 = 34;
 
 /// Dark frame, no backdrop, round corners — DWM only. Linux/macOS
 /// compositors already honour the transparent frameless window.
@@ -623,11 +625,23 @@ pub fn dress_window(title: &str) {
             &backdrop as *const i32 as *const c_void,
             4,
         );
-        let round: i32 = 2;
+        // The launcher draws its own rounded slab (18 px, anti-aliased).
+        // Windows 11 rounding (~8 px) plus its 1 px border made a second,
+        // smaller curve inside it — uneven, notched corners. Only one
+        // curve now: no system rounding, no system border; a maximized
+        // window gets square corners from the slab itself.
+        let no_round: i32 = 1; // DWMWCP_DONOTROUND
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &round as *const i32 as *const c_void,
+            &no_round as *const i32 as *const c_void,
+            4,
+        );
+        let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const c_void,
             4,
         );
         // Keep the acrylic surface from being dragged behind other windows oddly.

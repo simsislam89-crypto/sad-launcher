@@ -119,7 +119,7 @@ impl Launcher {
                 |ui| {
                     ui.set_width(left_w);
                     let frame = egui::Frame::new()
-                        .fill(skin.fill())
+                        .fill(skin.card())
                         .stroke(Stroke::new(1.0, skin.line_soft()))
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(egui::Margin::symmetric(20, 18));
@@ -232,12 +232,17 @@ impl Launcher {
                     });
 
                     ui.add_space(14.0);
+                    widgets::section_label(ui, skin, "ВЕРСИЯ");
+                    ui.add_space(4.0);
+                    self.version_picker(ui, skin, left_w);
+
+                    ui.add_space(14.0);
                     widgets::section_label(ui, skin, "СБОРКА / МОДПАК");
                     ui.add_space(4.0);
 
                     // Active profile card
                     let p_frame = egui::Frame::new()
-                        .fill(skin.fill())
+                        .fill(skin.card())
                         .stroke(Stroke::new(1.0, skin.line_soft()))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::symmetric(16, 12));
@@ -500,33 +505,6 @@ impl Launcher {
                         });
                     }
 
-                    ui.add_space(14.0);
-                    widgets::section_label(ui, skin, "ВЕРСИЯ ДЛЯ СБОРКИ");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        widgets::status_dot(
-                            ui,
-                            if selected_installed.is_some() { skin.ink() } else { skin.faint() },
-                            selected_installed.is_some(),
-                        );
-                        widgets::lead_text(
-                            ui,
-                            105.0,
-                            RichText::new(match &selected_installed {
-                                Some(v) => format!("{} · установлена ({})", spec.title(), v.id),
-                                None => format!("{} — скачается сама при «Играть»", spec.title()),
-                            })
-                            .font(theme::body(12.0))
-                            .color(skin.dim()),
-                            false,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::button_sized(ui, skin, "Все версии", Btn::Ghost, true, 26.0, 11.5, 10.0).clicked() {
-                                go_versions = true;
-                            }
-                        });
-                    });
-
                     if !java_ok || java_busy {
                         ui.add_space(12.0);
                         let warn = egui::Frame::new()
@@ -694,7 +672,7 @@ impl Launcher {
                         );
                     });
                     ui.add_space(12.0);
-                    if widgets::button(ui, skin, "Все версии", Btn::Outline, true).clicked() {
+                    if widgets::button(ui, skin, "Сменить версию", Btn::Outline, true).clicked() {
                         go_versions = true;
                     }
                     ui.add_space(6.0);
@@ -765,7 +743,7 @@ impl Launcher {
             self.go(crate::app::Tab::Build);
         }
         if go_versions {
-            self.go(crate::app::Tab::Versions);
+            self.version_picker_open = true;
         }
         if go_mods {
             self.go(crate::app::Tab::Mods);

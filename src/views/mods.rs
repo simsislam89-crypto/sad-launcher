@@ -646,7 +646,7 @@ fn skeleton_grid(ui: &mut Ui, skin: &Skin, count: usize) {
             };
             let fill = skin.fill().gamma_multiply(0.7 + 0.6 * wave);
             let p = ui.painter();
-            p.rect_filled(rect, CornerRadius::same(14), skin.fill().gamma_multiply(0.6));
+            p.rect_filled(rect, CornerRadius::same(14), skin.card());
             p.rect_filled(
                 Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(rect.width() - 24.0, 120.0)),
                 CornerRadius::same(10),
@@ -669,7 +669,7 @@ fn mod_row(ui: &mut Ui, skin: &Skin, name: &str, size: u64, enabled: bool, confi
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(10),
-        theme::lerp_color(skin.hover().gamma_multiply(0.45), skin.hover(), hover),
+        theme::lerp_color(skin.card(), skin.card_hover(), hover),
     );
     let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), enabled, 0.2);
     ui.painter().circle_filled(
@@ -760,7 +760,7 @@ fn hit_card(
     p.rect_filled(
         rect,
         CornerRadius::same(14),
-        theme::lerp_color(skin.hover().gamma_multiply(0.45), skin.hover().gamma_multiply(1.1), hover),
+        theme::lerp_color(skin.card(), skin.card_hover(), hover),
     );
     p.rect_stroke(
         rect,

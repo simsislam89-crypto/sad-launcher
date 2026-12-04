@@ -277,7 +277,7 @@ impl Launcher {
         let mut copy_str: Option<(String, &'static str)> = None;
 
         let frame = egui::Frame::new()
-            .fill(skin.fill())
+            .fill(skin.card())
             .stroke(Stroke::new(1.0, skin.line()))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(egui::Margin::symmetric(18, 16));

@@ -2,6 +2,7 @@
 
 pub mod build;
 pub mod effects;
+pub mod panel;
 pub mod mods;
 pub mod play;
 pub mod server;

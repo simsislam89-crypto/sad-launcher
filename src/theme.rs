@@ -55,6 +55,17 @@ impl Skin {
         Color32::from_rgba_unmultiplied(255, 255, 255, 9)
     }
 
+    /// Solid card surface: content blocks stay opaque whatever the window
+    /// transparency is — only the slab behind them shows the desktop.
+    pub fn card(&self) -> Color32 {
+        Color32::from_rgb(19, 19, 22)
+    }
+
+    /// Solid card surface under the pointer.
+    pub fn card_hover(&self) -> Color32 {
+        Color32::from_rgb(27, 27, 31)
+    }
+
     pub fn fill_strong(&self) -> Color32 {
         Color32::from_rgba_unmultiplied(255, 255, 255, 32)
     }
@@ -249,9 +260,25 @@ pub fn style(ctx: &egui::Context, skin: &Skin) {
     ctx.all_styles_mut(|target| *target = style.clone());
 }
 
+/// Corner radius of the window slab: rounded when floating, square when
+/// maximized or fullscreen (a rounded edge against the screen border
+/// leaves see-through notches in the corners).
+pub fn window_radius(ctx: &egui::Context) -> u8 {
+    let (maxed, full) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+    window_radius_for(maxed, full)
+}
+
+pub fn window_radius_for(maximized: bool, fullscreen: bool) -> u8 {
+    if maximized || fullscreen {
+        0
+    } else {
+        18
+    }
+}
+
 pub fn card_frame(skin: &Skin) -> egui::Frame {
     egui::Frame::new()
-        .fill(skin.fill())
+        .fill(skin.card())
         .stroke(egui::Stroke::new(1.0, skin.line_soft()))
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(16, 14))
@@ -365,4 +392,14 @@ pub fn tween(ctx: &egui::Context, id: egui::Id, target: f32, dur: f32) -> f32 {
         ctx.request_repaint();
     }
     current
+}
+
+#[cfg(test)]
+mod window_tests {
+    #[test]
+    fn square_corners_when_maximized() {
+        assert_eq!(super::window_radius_for(false, false), 18);
+        assert_eq!(super::window_radius_for(true, false), 0);
+        assert_eq!(super::window_radius_for(false, true), 0);
+    }
 }

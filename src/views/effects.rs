@@ -88,7 +88,7 @@ impl Launcher {
             });
             ui.add_space(3.0);
             let hint = if snap.mc_running {
-                "Включил — через секунду видно в игре: огонь, оверлеи, погода, частицы, яркость, туман и набор ресурспаков меняются без перезапуска. Гамма, тряска камеры и скачанные моды — после перезапуска."
+                "Включил — через секунду видно в игре: огонь, щит, стекло, трава, оверлеи, погода, частицы, яркость и туман меняются без перезапуска. Гамма, тряска камеры и скачанные моды — после перезапуска."
             } else {
                 "Настройки применяются сразу: при запуске игры всё уже включено, а во время игры меняется на лету."
             };
@@ -130,9 +130,14 @@ impl Launcher {
         let mut changed = false;
         let minor = effects::mc_minor_version(&spec.mc);
 
-        egui::ScrollArea::vertical()
-            .id_salt("effects-scroll")
-            .auto_shrink([false, false])
+        let mut scroll = egui::ScrollArea::vertical().id_salt("effects-scroll").auto_shrink([false, false]);
+        // Developer screenshots: MADRID_DEV_SCROLL=<px> opens the panel scrolled.
+        if let Some(px) = std::env::var("MADRID_DEV_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+            if ui.ctx().cumulative_frame_nr() < 30 {
+                scroll = scroll.vertical_scroll_offset(px);
+            }
+        }
+        scroll
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -371,6 +376,11 @@ impl Launcher {
                             }
                         });
                     }
+                    if self.effects.no_fire && !self.effects.no_fire_hide {
+                        let (sl_changed, sl_stopped) = strength_slider(ui, skin, &mut self.effects.fire_strength);
+                        changed |= sl_changed;
+                        auto_apply |= sl_stopped;
+                    }
 
                     divider(ui, skin);
 
@@ -579,17 +589,20 @@ impl Launcher {
 
                 ui.add_space(14.0);
 
-                // -------------------------------- 2½. Набор ресурспаков
+                // -------------------------------- 2½. Свои эффекты текстур
+                let has_jar = effects::client_jar(&self.cfg, &spec.mc).is_some();
                 ui.horizontal(|ui| {
-                    widgets::section_label(ui, skin, "НАБОР РЕСУРСПАКОВ · FPS И ЧИСТЫЙ ЭКРАН");
+                    widgets::section_label(ui, skin, "СВОИ ЭФФЕКТЫ ТЕКСТУР · С РЕГУЛИРОВКОЙ СИЛЫ");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let all_on = effects::RP_SET.iter().all(|p| self.effects.rp_set.iter().any(|s| s == p.slug));
+                        let all_on = effects::OWN_EFFECTS
+                            .iter()
+                            .all(|e| self.effects.own_mut(e.id).map(|(on, _)| *on).unwrap_or(false));
                         let label = if all_on { "Выключить все" } else { "Включить все" };
                         if widgets::button_sized(ui, skin, label, Btn::Outline, true, 24.0, 10.5, 10.0).clicked() {
-                            if all_on {
-                                self.effects.rp_set.clear();
-                            } else {
-                                self.effects.rp_set = effects::RP_SET.iter().map(|p| p.slug.to_string()).collect();
+                            for e in effects::OWN_EFFECTS.iter() {
+                                if let Some((on, _)) = self.effects.own_mut(e.id) {
+                                    *on = !all_on;
+                                }
                             }
                             changed = true;
                             auto_apply = true;
@@ -601,34 +614,36 @@ impl Launcher {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Самые скачиваемые паки Modrinth без модов. Скачиваются один раз и вливаются в ресурспак эффектов — включаются и выключаются прямо в игре.")
-                                .font(theme::body(11.5))
-                                .color(skin.faint()),
+                            RichText::new(if has_jar {
+                                "Лаунчер делает их сам из файлов вашей версии игры — ничего не скачивается. Меняются прямо в игре."
+                            } else {
+                                "Появятся, когда версия игры будет скачана: эффекты делаются из её собственных файлов."
+                            })
+                            .font(theme::body(11.5))
+                            .color(skin.faint()),
                         )
                         .wrap(),
                     );
                     ui.add_space(6.0);
-                    let fetching = self.rp_fetch_rx.is_some();
-                    for (i, pick) in effects::RP_SET.iter().enumerate() {
+                    for (i, e) in effects::OWN_EFFECTS.iter().enumerate() {
                         if i > 0 {
                             divider(ui, skin);
                         }
-                        let mut on = self.effects.rp_set.iter().any(|s| s == pick.slug);
-                        let cached = effects::rp_cached(pick.slug, &spec.mc).is_file();
-                        let badge = match (on, cached) {
-                            (true, true) => Some(("в игре".to_string(), true)),
-                            (true, false) if fetching => Some(("скачиваю…".to_string(), false)),
-                            (true, false) => Some(("не скачался".to_string(), false)),
-                            (false, _) => None,
+                        let Some((on, strength)) = self.effects.own_mut(e.id) else { continue };
+                        let badge = match (*on, has_jar, applied.pack_ok) {
+                            (true, true, true) => Some(("включено".to_string(), true)),
+                            (true, false, _) => Some(("нужна скачанная версия".to_string(), false)),
+                            _ => None,
                         };
-                        let res = effect_row(ui, skin, &mut on, pick.title, pick.desc, badge, None);
+                        let res = effect_row(ui, skin, on, e.title, e.desc, badge, None);
                         if res.toggled {
-                            self.effects.rp_set.retain(|s| s != pick.slug);
-                            if on {
-                                self.effects.rp_set.push(pick.slug.to_string());
-                            }
                             changed = true;
                             auto_apply = true;
+                        }
+                        if *on {
+                            let (sl_changed, sl_stopped) = strength_slider(ui, skin, strength);
+                            changed |= sl_changed;
+                            auto_apply |= sl_stopped;
                         }
                     }
                 });
@@ -1098,6 +1113,32 @@ fn readiness_badge(
     } else {
         None
     }
+}
+
+/// «Сила: 60 %» with a 10–100 % slider under an effect. Returns (value
+/// changed, drag finished → apply to the game).
+fn strength_slider(ui: &mut Ui, skin: &Skin, value: &mut f32) -> (bool, bool) {
+    let mut out = (false, false);
+    *value = effects::clamp_strength(*value);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(46.0);
+        ui.label(
+            RichText::new(format!("Сила: {:>3} %", (*value * 100.0).round() as u32))
+                .font(theme::mono(11.0))
+                .color(skin.dim()),
+        );
+        let sl = widgets::slider(ui, skin, value, effects::STRENGTH_MIN, 1.0);
+        if sl.changed() {
+            *value = (*value * 20.0).round() / 20.0;
+            *value = effects::clamp_strength(*value);
+            out.0 = true;
+        }
+        // A click (no drag) also applies.
+        if sl.drag_stopped() || (sl.clicked() && !sl.dragged()) {
+            out.1 = true;
+        }
+    });
+    out
 }
 
 fn effect_row(

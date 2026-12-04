@@ -41,6 +41,14 @@ pub struct AutomationSnapshot {
     pub next_afk_in: Option<u32>,
     pub mc_title: String,
     pub toggle_seq: u64,
+    /// Right Shift presses that ask for the effects panel.
+    pub panel_seq: u64,
+    /// The last press came from the game (in the world, cursor captured),
+    /// not from the launcher window.
+    pub panel_from_game: bool,
+    /// The game window the panel opens over, in screen pixels.
+    pub mc_hwnd: usize,
+    pub mc_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl Default for AutomationSnapshot {
@@ -57,6 +65,10 @@ impl Default for AutomationSnapshot {
             next_afk_in: None,
             mc_title: String::new(),
             toggle_seq: 0,
+            panel_seq: 0,
+            panel_from_game: false,
+            mc_hwnd: 0,
+            mc_rect: None,
         }
     }
 }
@@ -306,6 +318,9 @@ fn worker_loop(
     let mut cached_fg = FgInfo::default();
     let mut last_fg: Option<Instant> = None;
     let mut reload_seq = 0u64;
+    let mut prev_panel_down = false;
+    let mut panel_seq = 0u64;
+    let mut panel_from_game = false;
 
     while !rt.stop.load(Ordering::Relaxed) {
         let capturing = rt.capturing_bind.load(Ordering::Relaxed);
@@ -371,6 +386,24 @@ fn worker_loop(
         } else {
             cached_ext.2.clone()
         };
+
+        // Right Shift: the effects panel (fresh focus check on the press,
+        // the cached one may be up to 400 ms old).
+        let panel_down = !capturing && platform::is_vk_down(PANEL_VK);
+        if panel_down && !prev_panel_down {
+            let fg_now = platform::foreground_minecraft(child_pid);
+            let captured = fg_now.is_mc && platform::cursor_captured(fg_now.hwnd_raw);
+            if let Some(from_game) = panel_press_target(fg_now.is_mc, captured, platform::foreground_is_self()) {
+                panel_seq += 1;
+                panel_from_game = from_game;
+                if from_game {
+                    cached_ext = (true, fg_now.hwnd_raw, fg_now.title.clone());
+                }
+                ctx.request_repaint();
+            }
+        }
+        prev_panel_down = panel_down;
+        let mc_rect = if mc_hwnd != 0 { platform::window_rect(mc_hwnd) } else { None };
 
         let anti_afk_on = rt.anti_afk.load(Ordering::Relaxed);
         if anti_afk_on && !prev_anti_afk_on {
@@ -447,6 +480,7 @@ fn worker_loop(
                     || guard.toggle_seq != toggle_seq
                     || guard.reload_pending != reload_pending
                     || guard.reload_seq != reload_seq
+                    || guard.panel_seq != panel_seq
                     || guard.mc_title != mc_title;
                 guard.mc_running = mc_running;
                 guard.mc_focused = mc_focused;
@@ -459,6 +493,10 @@ fn worker_loop(
                 guard.next_afk_in = next_afk_in;
                 guard.mc_title = mc_title;
                 guard.toggle_seq = toggle_seq;
+                guard.panel_seq = panel_seq;
+                guard.panel_from_game = panel_from_game;
+                guard.mc_hwnd = mc_hwnd;
+                guard.mc_rect = mc_rect;
                 changed
             } else {
                 false
@@ -470,8 +508,9 @@ fn worker_loop(
 
         let sleep_ms = if clicking {
             (click_ms / 2).clamp(1, 15)
-        } else if ac_has_bind(&rt) {
-            // A hotkey press must still be caught (~40 ms is a short tap).
+        } else if ac_has_bind(&rt) || mc_running || platform::foreground_is_self() {
+            // A hotkey press (binds, Right Shift) must still be caught
+            // (~40 ms is a short tap).
             35
         } else if idle {
             400
@@ -483,6 +522,27 @@ fn worker_loop(
     if fine_timer {
         platform::fine_timer(false);
     }
+}
+
+/// Right Shift opens and closes the effects panel.
+pub const PANEL_VK: u16 = 0xA1;
+
+/// Where a Right Shift press counts: in the game only while playing in
+/// the world (cursor captured — never in chat, inventory or menus, where
+/// Shift types), or in the launcher's own window. Elsewhere it is ignored.
+pub fn panel_press_target(mc_focused: bool, mc_captured: bool, self_focused: bool) -> Option<bool> {
+    if mc_focused && mc_captured {
+        Some(true)
+    } else if self_focused {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Brings a window (the game) back to the front, restoring it if minimized.
+pub fn focus_window(hwnd: usize) {
+    platform::focus_hwnd(hwnd);
 }
 
 fn ac_has_bind(rt: &RuntimeConfig) -> bool {
@@ -656,6 +716,47 @@ mod platform {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    /// The foreground window belongs to this process (the launcher).
+    pub(super) fn foreground_is_self() -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        // SAFETY: valid window handle and out-parameter.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid == std::process::id()
+    }
+
+    /// Outer rectangle of a window in screen pixels.
+    pub(super) fn window_rect(hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+        let mut r = WinRect::default();
+        // SAFETY: plain out-parameter of the right size.
+        let ok = unsafe { GetWindowRect(hwnd as *mut c_void, &mut r) } != 0;
+        (ok && r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+    }
+
+    pub(super) fn focus_hwnd(hwnd: usize) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = hwnd as *mut c_void;
+        // SAFETY: plain window calls; a stale handle just fails.
+        unsafe {
+            if IsIconic(h) != 0 {
+                ShowWindow(h, 9);
+            }
+            SetForegroundWindow(h);
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -953,11 +1054,33 @@ mod platform {
     pub(super) fn poll_new_bind() -> Option<BindCapture> {
         None
     }
+
+    pub(super) fn foreground_is_self() -> bool {
+        false
+    }
+
+    pub(super) fn window_rect(_hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    pub(super) fn focus_hwnd(_hwnd: usize) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_shift_only_in_world_or_launcher() {
+        // Playing in the world → the panel opens over the game.
+        assert_eq!(panel_press_target(true, true, false), Some(true));
+        // Chat / inventory / pause menu: Shift types, the panel stays shut.
+        assert_eq!(panel_press_target(true, false, false), None);
+        // The launcher's own window.
+        assert_eq!(panel_press_target(false, false, true), Some(false));
+        // Any other program (a browser, Discord) — ignored.
+        assert_eq!(panel_press_target(false, false, false), None);
+    }
 
     #[test]
     fn parses_binds_and_clamps_values() {

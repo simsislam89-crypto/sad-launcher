@@ -64,7 +64,7 @@ impl Launcher {
         // Create new build form (collapsible card)
         if self.build_creating {
             let frame = egui::Frame::new()
-                .fill(skin.fill())
+                .fill(skin.card())
                 .stroke(Stroke::new(1.0, skin.line()))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(egui::Margin::symmetric(20, 16));
@@ -239,7 +239,7 @@ impl Launcher {
         let mods = profiles::list_profile_mods(&self.cfg, &current_profile.id);
 
         let frame = egui::Frame::new()
-            .fill(skin.fill())
+            .fill(skin.card())
             .stroke(Stroke::new(1.0, skin.line_soft()))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(egui::Margin::symmetric(20, 16));

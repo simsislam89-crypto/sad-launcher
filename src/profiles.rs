@@ -269,18 +269,54 @@ pub fn create_custom_profile(
 }
 
 /// Ensures each launched Minecraft version has its own isolated build folder.
-pub fn upsert_version_profile(cfg: &Config, spec: &Spec, version_id: &str) -> Result<Profile> {
-    let source = format!("version:{}", version_id.trim());
-    let mut profiles = load_profiles();
-    if let Some(existing) = profiles
+/// The build that runs `spec` when it is picked from the version list on
+/// «Старт»: the main build for its own release, otherwise a version build
+/// with the same release and loader. One version → one build: picking a
+/// version that is not downloaded yet and later picking the downloaded one
+/// lands in the same folder (an empty loader version matches any).
+pub fn find_spec_profile(profiles: &[Profile], spec: &Spec) -> Option<usize> {
+    let lv = spec.version.trim();
+    let same = |p: &Profile| {
+        p.mc_version == spec.mc
+            && Loader::parse(&p.loader) == spec.loader
+            && (lv.is_empty() || p.loader_version.is_empty() || p.loader_version == lv)
+    };
+    profiles
         .iter()
-        .find(|p| p.kind == ProfileKind::Custom && p.source == source)
-        .cloned()
-    {
-        std::fs::create_dir_all(profile_mods_dir(cfg, &existing.id))?;
-        return Ok(existing);
+        .position(|p| p.kind == ProfileKind::Default && same(p))
+        .or_else(|| {
+            profiles
+                .iter()
+                .position(|p| p.kind == ProfileKind::Custom && p.source.starts_with("version:") && same(p))
+        })
+}
+
+/// Finds or creates the build for a version picked on «Старт».
+/// `installed_id` is the version folder when it is already downloaded.
+pub fn upsert_spec_profile(cfg: &Config, spec: &Spec, installed_id: Option<&str>) -> Result<Profile> {
+    let mut profiles = load_profiles();
+    if let Some(i) = find_spec_profile(&profiles, spec) {
+        let lv = spec.version.trim();
+        if profiles[i].kind == ProfileKind::Custom && profiles[i].loader_version.is_empty() && !lv.is_empty() {
+            // Picked before download, now pinned to the version that came.
+            profiles[i].loader_version = lv.to_string();
+            profiles[i].name = spec.title();
+            if let Some(id) = installed_id {
+                profiles[i].source = format!("version:{}", id.trim());
+            }
+            save_profiles(&profiles)?;
+        }
+        let found = profiles[i].clone();
+        std::fs::create_dir_all(profile_mods_dir(cfg, &found.id))?;
+        return Ok(found);
     }
-    let id = unique_id(&profiles, &format!("ver-{}", sanitize_id(version_id)));
+    let version_id = match installed_id {
+        Some(id) => id.trim().to_string(),
+        None if spec.loader == Loader::Vanilla => spec.mc.clone(),
+        None => format!("{}-{}", spec.mc, spec.loader.id()),
+    };
+    let source = format!("version:{version_id}");
+    let id = unique_id(&profiles, &format!("ver-{}", sanitize_id(&version_id)));
     let profile = Profile {
         id: id.clone(),
         name: spec.title(),
@@ -650,6 +686,42 @@ mod tests {
         assert_eq!(cfg.instance_dir_for("default"), cfg.game_dir());
         assert_eq!(cfg.instance_dir_for(""), cfg.game_dir());
         assert_eq!(cfg.instance_dir_for("pack-x"), profiles_dir().join("pack-x"));
+    }
+
+    fn version_build(id: &str, mc: &str, loader: &str, lv: &str) -> Profile {
+        let mut p = Profile::madrid();
+        p.id = id.into();
+        p.kind = ProfileKind::Custom;
+        p.mc_version = mc.into();
+        p.loader = loader.into();
+        p.loader_version = lv.into();
+        p.source = format!("version:{mc}");
+        p
+    }
+
+    #[test]
+    fn picked_version_reuses_one_build() {
+        let mut pack = version_build("pack-x", "1.21.1", "fabric", "");
+        pack.kind = ProfileKind::Modpack;
+        pack.source = "modrinth:abc".into();
+        let list = vec![
+            Profile::madrid(),
+            pack,
+            version_build("ver-1-21-1", "1.21.1", "fabric", ""),
+            version_build("ver-1-20-4", "1.20.4", "vanilla", ""),
+        ];
+        // The main build owns its own release, any Forge build of it.
+        assert_eq!(find_spec_profile(&list, &Spec::new("1.20.1", Loader::Forge, "47.4.10")), Some(0));
+        // A modpack is never hijacked by the version list.
+        assert_eq!(find_spec_profile(&list, &Spec::new("1.21.1", Loader::Fabric, "0.16.9")), Some(2));
+        assert_eq!(find_spec_profile(&list, &Spec::new("1.20.4", Loader::Vanilla, "")), Some(3));
+        // Other loader or release — a new build.
+        assert_eq!(find_spec_profile(&list, &Spec::new("1.20.4", Loader::Fabric, "")), None);
+        assert_eq!(find_spec_profile(&list, &Spec::new("1.21.4", Loader::Vanilla, "")), None);
+        // A pinned build does not take another loader version.
+        let pinned = vec![version_build("ver-a", "1.21.1", "neoforge", "21.1.80")];
+        assert_eq!(find_spec_profile(&pinned, &Spec::new("1.21.1", Loader::NeoForge, "21.1.90")), None);
+        assert_eq!(find_spec_profile(&pinned, &Spec::new("1.21.1", Loader::NeoForge, "")), Some(0));
     }
 
     #[test]

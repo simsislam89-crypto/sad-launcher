@@ -69,29 +69,55 @@ pub struct EffectsConfig {
     pub autoclicker_rmb: bool,
     pub autoclicker_bind: String,
 
-    /// Ресурспаки набора «FPS и чистый экран» (slug Modrinth), влитые в
-    /// SadEffects — включаются и выключаются прямо в игре.
+    /// Высота «низкого огня»: 0.1 — чуть ниже, 1.0 — почти у края экрана.
+    pub fire_strength: f32,
+
+    // Свои эффекты текстур (без скачанных ресурспаков): вкл + сила 0.1..1.
+    pub low_shield: bool,
+    pub shield_strength: f32,
+    pub clear_glass: bool,
+    pub glass_strength: f32,
+    pub side_grass: bool,
+    pub grass_strength: f32,
+    pub soft_glint: bool,
+    pub glint_strength: f32,
+    pub slim_lanterns: bool,
+    pub lantern_strength: f32,
+
+    /// До 0.7.14: slug-и скачанных с Modrinth паков. Только читается —
+    /// при загрузке переводится в свои эффекты и больше не пишется.
+    #[serde(skip_serializing)]
     pub rp_set: Vec<String>,
 }
 
-/// Один ресурспак набора.
-pub struct RpPick {
-    pub slug: &'static str,
+/// One of our own texture effects: a switch and a strength slider.
+pub struct OwnEffect {
+    pub id: &'static str,
     pub title: &'static str,
     pub desc: &'static str,
 }
 
-/// Набор «FPS и чистый экран»: самые скачиваемые паки Modrinth, которым не
-/// нужны моды, — меньше огня и щита на экране, прозрачное стекло, лёгкие
-/// и понятные текстуры.
-pub const RP_SET: [RpPick; 6] = [
-    RpPick { slug: "low-fire-pack", title: "Низкий огонь", desc: "Огонь на экране в 2 раза ниже — видно, куда бежать (8 млн скачиваний)" },
-    RpPick { slug: "low-shield-pack", title: "Низкий щит", desc: "Щит не закрывает пол-экрана (5,9 млн)" },
-    RpPick { slug: "clear-glass", title: "Чистое стекло", desc: "Стекло без рамок и разводов (414 тыс.)" },
-    RpPick { slug: "fast-better-grass", title: "Быстрая трава", desc: "Трава по бокам блоков без потерь FPS (14 млн)" },
-    RpPick { slug: "even-better-enchants", title: "Понятные зачарования", desc: "Цвет книги показывает зачарование (5,4 млн)" },
-    RpPick { slug: "better-lanterns", title: "Аккуратные фонари", desc: "Фонари и цепи без лишних пикселей (4 млн)" },
+/// Texture effects made by the launcher itself from the game's own files
+/// (nothing is downloaded): they are written into the SadEffects pack and
+/// change in the running game.
+pub const OWN_EFFECTS: [OwnEffect; 5] = [
+    OwnEffect { id: "shield", title: "Низкий щит", desc: "Щит в руке опускается и не закрывает пол-экрана" },
+    OwnEffect { id: "glass", title: "Чистое стекло", desc: "Стекло без разводов, сильнее — тоньше и рамка" },
+    OwnEffect { id: "grass", title: "Трава по бокам", desc: "Трава свисает по бокам блоков — от пары пикселей до всей стороны, FPS не меняется" },
+    OwnEffect { id: "glint", title: "Тише блеск зачарований", desc: "Мерцание на зачарованных вещах и броне слабее" },
+    OwnEffect { id: "lanterns", title: "Аккуратные фонари", desc: "Фонари меньше и не лезут в глаза" },
 ];
+
+/// Every strength slider runs 10 %…100 %.
+pub const STRENGTH_MIN: f32 = 0.1;
+
+pub fn clamp_strength(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(STRENGTH_MIN, 1.0)
+    } else {
+        0.6
+    }
+}
 
 impl Default for EffectsConfig {
     fn default() -> Self {
@@ -138,12 +164,53 @@ impl Default for EffectsConfig {
             autoclicker_ms: 10,
             autoclicker_rmb: false,
             autoclicker_bind: "F6".into(),
+            fire_strength: 0.6,
+            low_shield: false,
+            shield_strength: 0.6,
+            clear_glass: false,
+            glass_strength: 0.8,
+            side_grass: false,
+            grass_strength: 0.5,
+            soft_glint: false,
+            glint_strength: 0.6,
+            slim_lanterns: false,
+            lantern_strength: 0.5,
             rp_set: Vec::new(),
         }
     }
 }
 
 impl EffectsConfig {
+    /// Switch and strength of an [`OWN_EFFECTS`] entry.
+    pub fn own_mut(&mut self, id: &str) -> Option<(&mut bool, &mut f32)> {
+        Some(match id {
+            "shield" => (&mut self.low_shield, &mut self.shield_strength),
+            "glass" => (&mut self.clear_glass, &mut self.glass_strength),
+            "grass" => (&mut self.side_grass, &mut self.grass_strength),
+            "glint" => (&mut self.soft_glint, &mut self.glint_strength),
+            "lanterns" => (&mut self.slim_lanterns, &mut self.lantern_strength),
+            _ => return None,
+        })
+    }
+
+    /// Packs switched on before 0.7.14 become our own effects; «Понятные
+    /// зачарования» has no vanilla equivalent and is dropped.
+    pub fn migrate_rp_set(&mut self) {
+        for slug in std::mem::take(&mut self.rp_set) {
+            match slug.as_str() {
+                "low-fire-pack" => {
+                    self.no_fire = true;
+                    self.no_fire_hide = false;
+                }
+                "low-shield-pack" => self.low_shield = true,
+                "clear-glass" => self.clear_glass = true,
+                "fast-better-grass" => self.side_grass = true,
+                "better-lanterns" => self.slim_lanterns = true,
+                _ => {}
+            }
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         [
             self.fullbright,
@@ -157,6 +224,11 @@ impl EffectsConfig {
             self.no_overlay,
             self.world_time,
             self.ambience,
+            self.low_shield,
+            self.clear_glass,
+            self.side_grass,
+            self.soft_glint,
+            self.slim_lanterns,
         ]
         .into_iter()
         .filter(|x| *x)
@@ -438,10 +510,20 @@ fn config_path() -> PathBuf {
 
 pub fn load() -> EffectsConfig {
     let path = config_path();
-    match std::fs::read_to_string(&path) {
+    let mut cfg: EffectsConfig = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default(),
         Err(_) => EffectsConfig::default(),
+    };
+    if !cfg.rp_set.is_empty() {
+        cfg.migrate_rp_set();
+        save(&cfg);
     }
+    // Downloaded packs are no longer used: drop their cache (ours only).
+    let old_cache = crate::config::data_dir().join("meta").join("rp-cache");
+    if old_cache.is_dir() {
+        let _ = std::fs::remove_dir_all(old_cache);
+    }
+    cfg
 }
 
 pub fn save(cfg: &EffectsConfig) {
@@ -682,127 +764,47 @@ fn jar_text(jar: &Path, name: &str) -> Option<String> {
     Some(text)
 }
 
-/// Where downloaded set packs are kept (shared by all builds).
-pub fn rp_cache_dir() -> PathBuf {
-    crate::config::data_dir().join("meta").join("rp-cache")
-}
-
-/// Cached zip of a set pack for this Minecraft version.
-pub fn rp_cached(slug: &str, mc: &str) -> PathBuf {
-    let mc = mc.split('-').next().unwrap_or(mc);
-    rp_cache_dir().join(format!("{slug}-{mc}.zip"))
-}
-
-/// Downloads the set packs that are switched on but not cached yet:
-/// the version made for this Minecraft, or the newest one.
-pub async fn fetch_set_packs(client: &reqwest::Client, mc: &str, slugs: &[String]) -> Result<Vec<String>> {
-    #[derive(Deserialize)]
-    struct V {
-        #[serde(default)]
-        files: Vec<F>,
-    }
-    #[derive(Deserialize)]
-    struct F {
-        url: String,
-        #[serde(default)]
-        primary: bool,
-    }
-    let base = mc.split('-').next().unwrap_or(mc).to_string();
-    let mut fetched = Vec::new();
-    for slug in slugs {
-        let dest = rp_cached(slug, &base);
-        if dest.is_file() {
-            continue;
-        }
-        let mut url = None;
-        for filter in [format!("?game_versions=[\"{base}\"]"), String::new()] {
-            let list: Vec<V> = client
-                .get(format!("https://api.modrinth.com/v2/project/{slug}/version{filter}"))
-                .send()
-                .await
-                .context("Modrinth не отвечает")?
-                .json()
-                .await
-                .unwrap_or_default();
-            if let Some(v) = list.into_iter().find(|v| !v.files.is_empty()) {
-                let f = v.files.iter().find(|f| f.primary).unwrap_or(&v.files[0]);
-                url = Some(f.url.clone());
-                break;
-            }
-        }
-        let Some(url) = url.filter(|u| u.starts_with("https://")) else {
-            continue;
-        };
-        std::fs::create_dir_all(rp_cache_dir())?;
-        crate::minecraft::download_file(client, &url, &dest, None).await?;
-        fetched.push(slug.clone());
-    }
-    Ok(fetched)
-}
-
-/// `assets/…` files of a downloaded pack (never outside `assets/`, no
-/// absolute paths or `..`; at most 64 МБ unpacked).
-fn set_pack_assets(zip_path: &Path) -> Vec<(String, Vec<u8>)> {
-    let Ok(file) = std::fs::File::open(zip_path) else {
-        return Vec::new();
-    };
-    let Ok(mut zip) = zip::ZipArchive::new(file) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut total = 0u64;
-    for i in 0..zip.len() {
-        let Ok(mut entry) = zip.by_index(i) else { continue };
-        if entry.is_dir() {
-            continue;
-        }
-        let name = entry.name().replace('\\', "/");
-        if !name.starts_with("assets/") || name.contains("..") || name.contains(':') {
-            continue;
-        }
-        total += entry.size();
-        if total > 64 * 1024 * 1024 {
-            break;
-        }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
-        if std::io::Read::read_to_end(&mut entry, &mut bytes).is_ok() {
-            out.push((name, bytes));
-        }
-    }
-    out
-}
-
-/// Everything the SadEffects pack holds for `cfg`. Set packs go first so
-/// the launcher's own textures win where both change the same file.
+/// Everything the SadEffects pack holds for `cfg`. Texture effects are
+/// made from the game's own client jar — nothing is downloaded.
 fn pack_files(mc_version: &str, cfg: &EffectsConfig, client_jar: Option<&Path>) -> Result<PackFiles> {
     let mut files: PackFiles = Vec::new();
     let put = |files: &mut PackFiles, name: String, bytes: Vec<u8>| {
         files.retain(|(n, _)| *n != name);
         files.push((name, bytes));
     };
+    let jar = client_jar.and_then(Jar::open);
     let format = client_jar
         .and_then(client_pack_format)
         .unwrap_or_else(|| pack_format_for_mc(mc_version));
     put(&mut files, "pack.mcmeta".into(), pack_mcmeta(format).into_bytes());
 
-    for slug in &cfg.rp_set {
-        for (name, bytes) in set_pack_assets(&rp_cached(slug, mc_version)) {
-            put(&mut files, name, bytes);
-        }
-    }
-
     let blank = transparent_png(16)?;
     if cfg.no_fire {
-        let normal = if cfg.no_fire_hide { blank.clone() } else { low_fire_png(false)? };
-        let soul = if cfg.no_fire_hide { blank.clone() } else { low_fire_png(true)? };
-        for (name, bytes) in [
-            ("assets/minecraft/textures/block/fire_0.png", &normal),
-            ("assets/minecraft/textures/block/fire_1.png", &normal),
-            ("assets/minecraft/textures/block/soul_fire_0.png", &soul),
-            ("assets/minecraft/textures/block/soul_fire_1.png", &soul),
+        for (name, soul) in [
+            ("assets/minecraft/textures/block/fire_0.png", false),
+            ("assets/minecraft/textures/block/fire_1.png", false),
+            ("assets/minecraft/textures/block/soul_fire_0.png", true),
+            ("assets/minecraft/textures/block/soul_fire_1.png", true),
         ] {
-            put(&mut files, name.into(), bytes.clone());
-            put(&mut files, format!("{name}.mcmeta"), b"{\"animation\":{\"frametime\":2}}".to_vec());
+            // The game's own flames, lowered; without a jar a drawn stub.
+            let lowered = (!cfg.no_fire_hide)
+                .then(|| jar.as_ref().and_then(|jar| jar.image(name).map(|img| (jar, img))))
+                .flatten();
+            if let Some((jar, img)) = lowered {
+                put(&mut files, name.into(), png_bytes(&lower_fire(&img, clamp_strength(cfg.fire_strength)))?);
+                if let Some(meta) = jar.bytes(&format!("{name}.mcmeta")) {
+                    put(&mut files, format!("{name}.mcmeta"), meta);
+                }
+            } else {
+                let bytes = if cfg.no_fire_hide { blank.clone() } else { low_fire_png(soul)? };
+                put(&mut files, name.into(), bytes);
+                put(&mut files, format!("{name}.mcmeta"), b"{\"animation\":{\"frametime\":2}}".to_vec());
+            }
+        }
+    }
+    if let Some(jar) = jar.as_ref() {
+        for (name, bytes) in own_effect_files(jar, cfg)? {
+            put(&mut files, name, bytes);
         }
     }
     if cfg.no_fluid && cfg.no_fluid_water {
@@ -858,11 +860,11 @@ fn pack_files(mc_version: &str, cfg: &EffectsConfig, client_jar: Option<&Path>) 
     }
 
     // Live lighting / fog through the game's own core shaders.
-    if let Some(jar) = client_jar {
+    if let Some(jar) = jar.as_ref() {
         if cfg.fullbright {
             let strength = ((cfg.fullbright_gamma - 1.0) / 14.0).clamp(0.15, 1.0);
             for path in LIGHT_SHADERS {
-                if let Some(patched) = jar_text(jar, path).and_then(|src| patch_light_glsl(&src, strength)) {
+                if let Some(patched) = jar.text(path).and_then(|src| patch_light_glsl(&src, strength)) {
                     put(&mut files, path.into(), patched.into_bytes());
                     break;
                 }
@@ -871,7 +873,7 @@ fn pack_files(mc_version: &str, cfg: &EffectsConfig, client_jar: Option<&Path>) 
         let fog_off = (cfg.custom_fog && cfg.fog_disable) || cfg.no_fluid;
         let fog_scale = if cfg.custom_fog && !cfg.fog_disable { 1.0 / cfg.fog_density.max(0.05) } else { 1.0 };
         if fog_off || fog_scale > 1.01 {
-            if let Some(patched) = jar_text(jar, "assets/minecraft/shaders/include/fog.glsl")
+            if let Some(patched) = jar.text("assets/minecraft/shaders/include/fog.glsl")
                 .and_then(|src| patch_fog_glsl(&src, fog_off, fog_scale))
             {
                 put(&mut files, "assets/minecraft/shaders/include/fog.glsl".into(), patched.into_bytes());
@@ -879,6 +881,247 @@ fn pack_files(mc_version: &str, cfg: &EffectsConfig, client_jar: Option<&Path>) 
         }
     }
     Ok(files)
+}
+
+/// The client jar, opened once for a whole pack build: its directory has
+/// thousands of entries, reading it per file made one apply take seconds.
+struct Jar(std::cell::RefCell<zip::ZipArchive<std::fs::File>>);
+
+impl Jar {
+    fn open(path: &Path) -> Option<Jar> {
+        let zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+        Some(Jar(std::cell::RefCell::new(zip)))
+    }
+
+    /// A file of at most 8 МБ.
+    fn bytes(&self, name: &str) -> Option<Vec<u8>> {
+        let mut zip = self.0.borrow_mut();
+        let entry = zip.by_name(name).ok()?;
+        if entry.size() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        std::io::Read::read_to_end(&mut std::io::Read::take(entry, 8 * 1024 * 1024), &mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        String::from_utf8(self.bytes(name)?).ok()
+    }
+
+    /// A PNG texture (sane sizes only).
+    fn image(&self, name: &str) -> Option<RgbaImage> {
+        let bytes = self.bytes(name)?;
+        let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png).ok()?.to_rgba8();
+        (img.width() > 0 && img.width() <= 1024 && img.height() > 0 && img.height() <= 16384).then_some(img)
+    }
+}
+
+#[cfg(test)]
+fn jar_image(jar: &Path, name: &str) -> Option<RgbaImage> {
+    Jar::open(jar)?.image(name)
+}
+
+const GLASS_COLORS: [&str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple",
+    "blue", "brown", "green", "red", "black",
+];
+
+fn scale_alpha(px: &mut Rgba<u8>, factor: f32) {
+    px.0[3] = (px.0[3] as f32 * factor.clamp(0.0, 1.0)).round() as u8;
+}
+
+/// Fire frames (a vertical strip of square frames) with the flames moved
+/// down by up to 60 % of a frame and a little fainter.
+pub fn lower_fire(img: &RgbaImage, strength: f32) -> RgbaImage {
+    let s = clamp_strength(strength);
+    let w = img.width();
+    let fh = w.min(img.height()).max(1);
+    let frames = (img.height() / fh).max(1);
+    let shift = (fh as f32 * 0.6 * s).round() as u32;
+    let fade = 1.0 - 0.3 * s;
+    let mut out = RgbaImage::from_pixel(w, img.height(), Rgba([0, 0, 0, 0]));
+    for f in 0..frames {
+        for y in 0..fh.saturating_sub(shift) {
+            for x in 0..w {
+                let mut px = *img.get_pixel(x, f * fh + y);
+                scale_alpha(&mut px, fade);
+                out.put_pixel(x, f * fh + y + shift, px);
+            }
+        }
+    }
+    out
+}
+
+/// Glass with the streaks gone: the inside fades out (stained glass keeps
+/// some colour), the 1 px frame thins out at high strength. `edge_only`:
+/// pane tops, which are all edge.
+pub fn clear_glass_image(img: &RgbaImage, strength: f32, stained: bool, edge_only: bool) -> RgbaImage {
+    let s = clamp_strength(strength);
+    let mut out = img.clone();
+    let w = img.width();
+    let fh = w.min(img.height()).max(1);
+    for (x, y, px) in out.enumerate_pixels_mut() {
+        let ly = y % fh;
+        let border = edge_only || x == 0 || ly == 0 || x + 1 == w || ly + 1 == fh;
+        let factor = if border {
+            1.0 - 0.75 * s
+        } else if stained {
+            1.0 - 0.7 * s
+        } else {
+            1.0 - s
+        };
+        scale_alpha(px, factor);
+    }
+    out
+}
+
+/// The grass overlay of a block's side: the grass top hangs down `strength`
+/// of the side with a ragged edge; past that the game's own overlay.
+pub fn side_grass_overlay(top: &RgbaImage, overlay: &RgbaImage, strength: f32) -> RgbaImage {
+    let s = clamp_strength(strength);
+    let (w, h) = overlay.dimensions();
+    let depth = (h as f32 * s).round() as u32;
+    let mut out = overlay.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // 0…2 px of jitter so the edge is not a ruler line.
+            let jitter = if depth >= h { 0 } else { (x * 7 + 3) % 3 };
+            if y < depth + jitter {
+                let tx = (x * top.width() / w.max(1)).min(top.width() - 1);
+                let ty = (y * top.height() / h.max(1)).min(top.height() - 1);
+                let mut px = *top.get_pixel(tx, ty);
+                px.0[3] = 255;
+                out.put_pixel(x, y, px);
+            }
+        }
+    }
+    out
+}
+
+/// Enchantment glint, dimmer: it is drawn additively, so darker = weaker.
+pub fn soften_glint(img: &RgbaImage, strength: f32) -> RgbaImage {
+    let k = 1.0 - 0.85 * clamp_strength(strength);
+    let mut out = img.clone();
+    for px in out.pixels_mut() {
+        for c in 0..3 {
+            px.0[c] = (px.0[c] as f32 * k).round() as u8;
+        }
+    }
+    out
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Shield model with the first-person hold moved down (up to 9 px).
+pub fn patch_shield_json(text: &str, strength: f32) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let display = v.get_mut("display")?.as_object_mut()?;
+    let drop = 9.0 * clamp_strength(strength) as f64;
+    let mut touched = false;
+    for key in ["firstperson_righthand", "firstperson_lefthand"] {
+        if let Some(t) = display.get_mut(key).and_then(|d| d.get_mut("translation")).and_then(|t| t.as_array_mut()) {
+            if let Some(y) = t.get(1).and_then(|y| y.as_f64()) {
+                t[1] = serde_json::json!(round2(y - drop));
+                touched = true;
+            }
+        }
+    }
+    touched.then(|| serde_json::to_string_pretty(&v).ok()).flatten()
+}
+
+/// Lantern model shrunk by up to 35 % around its middle: a standing lantern
+/// keeps its bottom on the block, a hanging one its top on the ceiling.
+pub fn slim_lantern_json(text: &str, strength: f32, hanging: bool) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let f = 1.0 - 0.35 * clamp_strength(strength) as f64;
+    let map = |p: &mut serde_json::Value| {
+        if let Some(a) = p.as_array_mut() {
+            if a.len() == 3 {
+                let get = |i: usize| a[i].as_f64().unwrap_or(0.0);
+                let (x, y, z) = (get(0), get(1), get(2));
+                let y2 = if hanging { 16.0 - (16.0 - y) * f } else { y * f };
+                *a = vec![
+                    serde_json::json!(round2(8.0 + (x - 8.0) * f)),
+                    serde_json::json!(round2(y2)),
+                    serde_json::json!(round2(8.0 + (z - 8.0) * f)),
+                ];
+            }
+        }
+    };
+    let elements = v.get_mut("elements")?.as_array_mut()?;
+    for e in elements.iter_mut() {
+        for key in ["from", "to"] {
+            if let Some(p) = e.get_mut(key) {
+                map(p);
+            }
+        }
+        if let Some(o) = e.get_mut("rotation").and_then(|r| r.get_mut("origin")) {
+            map(o);
+        }
+    }
+    serde_json::to_string_pretty(&v).ok()
+}
+
+/// Files of the switched-on [`OWN_EFFECTS`], made from the client jar.
+/// A texture keeps the game's own `.mcmeta` next to it (animation, mipmaps).
+fn own_effect_files(jar: &Jar, cfg: &EffectsConfig) -> Result<PackFiles> {
+    let mut out: PackFiles = Vec::new();
+    let texture = |out: &mut PackFiles, name: &str, img: RgbaImage| -> Result<()> {
+        out.push((name.to_string(), png_bytes(&img)?));
+        if let Some(meta) = jar.bytes(&format!("{name}.mcmeta")) {
+            out.push((format!("{name}.mcmeta"), meta));
+        }
+        Ok(())
+    };
+    if cfg.clear_glass {
+        let s = cfg.glass_strength;
+        let mut names = vec![("glass".to_string(), false)];
+        names.extend(GLASS_COLORS.iter().map(|c| (format!("{c}_stained_glass"), true)));
+        for (base, stained) in names {
+            for (suffix, edge_only) in [("", false), ("_pane_top", true)] {
+                let name = format!("assets/minecraft/textures/block/{base}{suffix}.png");
+                if let Some(img) = jar.image(&name) {
+                    texture(&mut out, &name, clear_glass_image(&img, s, stained, edge_only))?;
+                }
+            }
+        }
+    }
+    if cfg.side_grass {
+        let top = jar.image("assets/minecraft/textures/block/grass_block_top.png");
+        let name = "assets/minecraft/textures/block/grass_block_side_overlay.png";
+        if let (Some(top), Some(overlay)) = (top, jar.image(name)) {
+            texture(&mut out, name, side_grass_overlay(&top, &overlay, cfg.grass_strength))?;
+        }
+    }
+    if cfg.soft_glint {
+        for kind in ["item", "entity", "armor"] {
+            let name = format!("assets/minecraft/textures/misc/enchanted_glint_{kind}.png");
+            if let Some(img) = jar.image(&name) {
+                texture(&mut out, &name, soften_glint(&img, cfg.glint_strength))?;
+            }
+        }
+    }
+    if cfg.low_shield {
+        for name in ["assets/minecraft/models/item/shield.json", "assets/minecraft/models/item/shield_blocking.json"] {
+            if let Some(json) = jar.text(name).and_then(|t| patch_shield_json(&t, cfg.shield_strength)) {
+                out.push((name.to_string(), json.into_bytes()));
+            }
+        }
+    }
+    if cfg.slim_lanterns {
+        for (name, hanging) in [
+            ("assets/minecraft/models/block/template_lantern.json", false),
+            ("assets/minecraft/models/block/template_hanging_lantern.json", true),
+        ] {
+            if let Some(json) = jar.text(name).and_then(|t| slim_lantern_json(&t, cfg.lantern_strength, hanging)) {
+                out.push((name.to_string(), json.into_bytes()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Writes `files` into the pack folder: only what changed is written,
@@ -1050,6 +1293,189 @@ pub fn client_jar(cfg: &Config, mc: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strip(w: u32, frames: u32) -> RgbaImage {
+        // Every frame: opaque top row, transparent rest.
+        let mut img = RgbaImage::from_pixel(w, w * frames, Rgba([0, 0, 0, 0]));
+        for f in 0..frames {
+            for x in 0..w {
+                img.put_pixel(x, f * w, Rgba([255, 120, 0, 200]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn fire_moves_down_per_frame_and_never_spills() {
+        let img = strip(16, 4);
+        let low = lower_fire(&img, 1.0);
+        assert_eq!(low.dimensions(), img.dimensions());
+        // 60 % of 16 px = 10 px down in EVERY frame, a bit fainter.
+        for f in 0..4 {
+            assert_eq!(low.get_pixel(3, f * 16).0[3], 0, "frame {f} top must be empty");
+            let moved = low.get_pixel(3, f * 16 + 10);
+            assert!(moved.0[3] > 0 && moved.0[3] < 200, "frame {f}: {moved:?}");
+        }
+        // Weakest setting still moves (10 % → 1 px), NaN falls back.
+        assert_eq!(lower_fire(&img, 0.0).get_pixel(0, 1).0[3] > 0, true);
+        assert_eq!(lower_fire(&img, f32::NAN).dimensions(), img.dimensions());
+        // Odd sizes (not a strip, 1×1) do not panic.
+        let _ = lower_fire(&RgbaImage::new(1, 1), 1.0);
+        let _ = lower_fire(&RgbaImage::new(32, 16), 1.0);
+    }
+
+    #[test]
+    fn glass_clears_inside_keeps_frame_and_colour() {
+        let img = RgbaImage::from_pixel(16, 16, Rgba([200, 220, 255, 160]));
+        let clear = clear_glass_image(&img, 1.0, false, false);
+        assert_eq!(clear.get_pixel(8, 8).0[3], 0, "plain glass inside goes clear");
+        assert_eq!(clear.get_pixel(0, 8).0[3], 40, "frame thins to a quarter");
+        let stained = clear_glass_image(&img, 1.0, true, false);
+        assert!(stained.get_pixel(8, 8).0[3] > 0, "stained glass keeps its colour");
+        let pane = clear_glass_image(&img, 1.0, false, true);
+        assert_eq!(pane.get_pixel(8, 8).0[3], 40);
+        let mild = clear_glass_image(&img, 0.1, false, false);
+        assert_eq!(mild.get_pixel(8, 8).0[3], 144);
+    }
+
+    #[test]
+    fn grass_hangs_by_strength() {
+        let top = RgbaImage::from_pixel(16, 16, Rgba([120, 120, 120, 255]));
+        let overlay = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        let full = side_grass_overlay(&top, &overlay, 1.0);
+        assert!(full.pixels().all(|p| p.0[3] == 255), "100 % = whole side green");
+        let half = side_grass_overlay(&top, &overlay, 0.5);
+        assert_eq!(half.get_pixel(5, 0).0[3], 255);
+        assert_eq!(half.get_pixel(5, 15).0[3], 0, "bottom stays dirt");
+        // Top texture of another size (HD pack in the jar? no — but be safe).
+        let big_top = RgbaImage::from_pixel(64, 64, Rgba([90, 90, 90, 255]));
+        let mixed = side_grass_overlay(&big_top, &overlay, 0.3);
+        assert_eq!(mixed.dimensions(), (16, 16));
+    }
+
+    #[test]
+    fn glint_gets_darker_never_brighter() {
+        let img = RgbaImage::from_pixel(4, 4, Rgba([200, 100, 255, 255]));
+        let soft = soften_glint(&img, 1.0);
+        let p = soft.get_pixel(0, 0);
+        assert_eq!(p.0, [30, 15, 38, 255]);
+        assert!(soften_glint(&img, 0.1).get_pixel(0, 0).0[0] < 200);
+    }
+
+    #[test]
+    fn shield_json_lowered_and_broken_json_skipped() {
+        let vanilla = r#"{"parent":"builtin/entity","display":{"firstperson_righthand":{"translation":[-10,2,-10]},"firstperson_lefthand":{"translation":[10,0,-10]},"gui":{"translation":[2,3,0]}}}"#;
+        let out = patch_shield_json(vanilla, 1.0).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["display"]["firstperson_righthand"]["translation"][1], -7.0);
+        assert_eq!(v["display"]["firstperson_lefthand"]["translation"][1], -9.0);
+        assert_eq!(v["display"]["gui"]["translation"][1], 3, "inventory icon untouched");
+        assert_eq!(v["parent"], "builtin/entity");
+        // HTML / empty / no display / no translation → nothing written.
+        assert!(patch_shield_json("<html>404</html>", 1.0).is_none());
+        assert!(patch_shield_json("", 1.0).is_none());
+        assert!(patch_shield_json(r#"{"parent":"x"}"#, 1.0).is_none());
+        assert!(patch_shield_json(r#"{"display":{"gui":{}}}"#, 1.0).is_none());
+    }
+
+    #[test]
+    fn lanterns_shrink_around_their_anchor() {
+        let standing = r#"{"elements":[{"from":[5,0,5],"to":[11,7,11],"rotation":{"origin":[8,8,8],"axis":"y","angle":45}}]}"#;
+        let v: serde_json::Value = serde_json::from_str(&slim_lantern_json(standing, 1.0, false).unwrap()).unwrap();
+        assert_eq!(v["elements"][0]["from"], serde_json::json!([6.05, 0.0, 6.05]), "bottom stays on the block");
+        assert_eq!(v["elements"][0]["to"][1], 4.55);
+        assert_eq!(v["elements"][0]["rotation"]["axis"], "y");
+        let hanging = r#"{"elements":[{"from":[5,1,5],"to":[11,16,11]}]}"#;
+        let v: serde_json::Value = serde_json::from_str(&slim_lantern_json(hanging, 1.0, true).unwrap()).unwrap();
+        assert_eq!(v["elements"][0]["to"][1], 16.0, "top stays on the ceiling");
+        assert!(slim_lantern_json("not json", 1.0, false).is_none());
+        assert!(slim_lantern_json(r#"{"elements":"oops"}"#, 1.0, false).is_none());
+    }
+
+    #[test]
+    fn old_packs_become_own_effects() {
+        let mut cfg = EffectsConfig { rp_set: ["low-fire-pack", "low-shield-pack", "clear-glass", "fast-better-grass", "even-better-enchants", "better-lanterns", "мусор"].map(String::from).to_vec(), ..Default::default() };
+        cfg.no_fire_hide = true;
+        cfg.migrate_rp_set();
+        assert!(cfg.rp_set.is_empty());
+        assert!(cfg.no_fire && !cfg.no_fire_hide && cfg.low_shield && cfg.clear_glass && cfg.side_grass && cfg.slim_lanterns);
+        assert!(!cfg.soft_glint, "enchant colours have no vanilla equivalent");
+        // Never written back, old configs still read.
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("rp_set"));
+        let back: EffectsConfig = serde_json::from_str(r#"{"rp_set":["clear-glass"],"glass_strength":"битое"}"#).unwrap_or_default();
+        let _ = back;
+        let old: EffectsConfig = serde_json::from_str(r#"{"rp_set":["clear-glass"]}"#).unwrap();
+        assert_eq!(old.rp_set, ["clear-glass"]);
+        assert_eq!(old.glass_strength, 0.8);
+    }
+
+    #[test]
+    fn own_effects_switches_are_all_wired() {
+        let mut cfg = EffectsConfig::default();
+        for e in OWN_EFFECTS.iter() {
+            let (on, s) = cfg.own_mut(e.id).expect(e.id);
+            *on = true;
+            *s = 1.0;
+        }
+        assert!(cfg.low_shield && cfg.clear_glass && cfg.side_grass && cfg.soft_glint && cfg.slim_lanterns);
+        assert!(cfg.own_mut("nope").is_none());
+        assert_eq!(clamp_strength(5.0), 1.0);
+        assert_eq!(clamp_strength(-1.0), STRENGTH_MIN);
+    }
+
+    /// The real client jars on this machine (1.20.1 and 26.3): every own
+    /// effect produces its files, PNGs decode, JSON parses. Skipped when
+    /// a version is not downloaded.
+    #[test]
+    #[ignore]
+    fn live_own_effects_from_real_jars() {
+        let mut cfg = EffectsConfig { no_fire: true, ..Default::default() };
+        for e in OWN_EFFECTS.iter() {
+            *cfg.own_mut(e.id).unwrap().0 = true;
+        }
+        let game = crate::config::Config::default().game_dir();
+        let mut checked = 0;
+        for mc in ["1.20.1", "26.3"] {
+            let jar = game.join("versions").join(mc).join(format!("{mc}.jar"));
+            if !jar.is_file() {
+                eprintln!("{mc}: не скачана, пропуск");
+                continue;
+            }
+            checked += 1;
+            let files = pack_files(mc, &cfg, Some(&jar)).unwrap();
+            let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+            for must in [
+                "assets/minecraft/textures/block/fire_0.png",
+                "assets/minecraft/textures/block/fire_0.png.mcmeta",
+                "assets/minecraft/textures/block/glass.png",
+                "assets/minecraft/textures/block/black_stained_glass_pane_top.png",
+                "assets/minecraft/textures/block/grass_block_side_overlay.png",
+                "assets/minecraft/textures/misc/enchanted_glint_item.png",
+                "assets/minecraft/models/item/shield.json",
+                "assets/minecraft/models/item/shield_blocking.json",
+                "assets/minecraft/models/block/template_lantern.json",
+                "assets/minecraft/models/block/template_hanging_lantern.json",
+            ] {
+                assert!(names.contains(&must), "{mc}: нет {must}");
+            }
+            for (name, bytes) in &files {
+                if name.ends_with(".png") {
+                    let img = image::load_from_memory(bytes).unwrap_or_else(|e| panic!("{mc} {name}: {e}"));
+                    assert!(img.width() > 0);
+                } else if name.ends_with(".json") || name.ends_with(".mcmeta") {
+                    serde_json::from_slice::<serde_json::Value>(bytes).unwrap_or_else(|e| panic!("{mc} {name}: {e}"));
+                }
+            }
+            // The real vanilla fire really moved down.
+            let orig = jar_image(&jar, "assets/minecraft/textures/block/fire_0.png").unwrap();
+            let low = image::load_from_memory(&files.iter().find(|(n, _)| n == "assets/minecraft/textures/block/fire_0.png").unwrap().1).unwrap().to_rgba8();
+            let top_alpha = |img: &RgbaImage| (0..img.width()).map(|x| img.get_pixel(x, 0).0[3] as u32).sum::<u32>();
+            assert!(top_alpha(&low) < top_alpha(&orig) || top_alpha(&orig) == 0, "{mc}: огонь не опустился");
+            eprintln!("{mc}: {} файлов, всё читается", files.len());
+        }
+        assert!(checked > 0, "ни одной скачанной версии");
+    }
 
     #[test]
     fn pack_format_matches_mc_releases() {

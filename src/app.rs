@@ -29,10 +29,8 @@ static PUBLIC_IP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Play,
-    Versions,
     Build,
     Mods,
-    Effects,
     Server,
     Settings,
 }
@@ -54,25 +52,15 @@ impl NavEntry {
 }
 
 impl Tab {
-    pub fn all() -> [Tab; 7] {
-        [
-            Tab::Play,
-            Tab::Versions,
-            Tab::Build,
-            Tab::Mods,
-            Tab::Effects,
-            Tab::Server,
-            Tab::Settings,
-        ]
+    pub fn all() -> [Tab; 5] {
+        [Tab::Play, Tab::Build, Tab::Mods, Tab::Server, Tab::Settings]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Play => "Старт",
-            Tab::Versions => "Версии",
             Tab::Build => "Сборка",
             Tab::Mods => "Моды",
-            Tab::Effects => "Эффекты",
             Tab::Server => "Игра с другом",
             Tab::Settings => "Настройки",
         }
@@ -81,10 +69,8 @@ impl Tab {
     pub fn icon(self) -> Icon {
         match self {
             Tab::Play => Icon::Compass,
-            Tab::Versions => Icon::Cube,
             Tab::Build => Icon::Layers,
             Tab::Mods => Icon::Course,
-            Tab::Effects => Icon::Effects,
             Tab::Server => Icon::Server,
             Tab::Settings => Icon::Sliders,
         }
@@ -669,6 +655,8 @@ pub struct Launcher {
     about_at: Option<Instant>,
     pub versions_filter: String,
     pub versions_all: bool,
+    /// The version list on «Старт» is open.
+    pub version_picker_open: bool,
     pub was_running: bool,
     pub was_mc_running: bool,
     /// Server the game should join once an install finishes.
@@ -757,8 +745,6 @@ pub struct Launcher {
     pub effects_status: Option<(bool, String)>,
     /// Effects changed but not yet written to effects.json (slider drag).
     pub effects_dirty: bool,
-    /// Set packs being downloaded (Modrinth) for the effects pack.
-    pub rp_fetch_rx: Option<Receiver<Result<Vec<String>, String>>>,
     /// Settings changed but config.json not yet written (slider drag).
     pub cfg_dirty: bool,
     /// options.txt / SadEffects.zip check for the Effects tab: re-read at
@@ -769,6 +755,9 @@ pub struct Launcher {
     pub auto_snap: crate::automation::AutomationSnapshot,
     auto_seen_toggle_seq: u64,
     auto_seen_reload_seq: u64,
+    auto_seen_panel_seq: u64,
+    /// Effects panel (Right Shift), over the game or in the window.
+    pub effects_panel: Option<crate::views::panel::EffectsPanel>,
     pub bind_capture: Option<crate::automation::BindTarget>,
     // first-run nickname screen
     pub nick_buf: String,
@@ -1278,6 +1267,7 @@ impl Launcher {
             about_at: None,
             versions_filter: String::new(),
             versions_all: false,
+            version_picker_open: false,
             was_running: false,
             was_mc_running: false,
             pending_target: None,
@@ -1346,13 +1336,14 @@ impl Launcher {
             effects_status: None,
             effects_applied: None,
             effects_dirty: false,
-            rp_fetch_rx: None,
             cfg_dirty: false,
             effects_mod_task: None,
             automation,
             auto_snap,
             auto_seen_toggle_seq: 0,
             auto_seen_reload_seq: 0,
+            auto_seen_panel_seq: 0,
+            effects_panel: None,
             bind_capture: None,
             nick_buf: String::new(),
             build_selected_id: String::new(),
@@ -1396,9 +1387,15 @@ impl Launcher {
         if let Ok(tab) = std::env::var("MADRID_DEV_TAB") {
             app.tab = match tab.as_str() {
                 "play" => Tab::Play,
-                "versions" => Tab::Versions,
+                "versions" => {
+                    app.version_picker_open = true;
+                    Tab::Play
+                }
                 "build" => Tab::Build,
-                "effects" => Tab::Effects,
+                "effects" => {
+                    app.effects_panel = Some(crate::views::panel::EffectsPanel::in_window());
+                    Tab::Play
+                }
                 "server" => Tab::Server,
                 "settings" => Tab::Settings,
                 _ => Tab::Mods,
@@ -2104,7 +2101,6 @@ impl Launcher {
         let instance = self.cfg.instance_dir();
         let spec = self.active_spec();
         let mc_running = self.auto_snap.mc_running || self.shared.is_game_running();
-        self.fetch_missing_rp_set(&spec.mc);
         let jar = crate::effects::client_jar(&self.cfg, &spec.mc);
         match crate::effects::apply_to_instance(&instance, &spec.mc, &self.effects, jar.as_deref()) {
             Ok(rep) => {
@@ -2134,34 +2130,6 @@ impl Launcher {
                 }
             }
         }
-    }
-
-    /// Downloads switched-on set packs that are not cached yet; when they
-    /// arrive the effects are applied again (and the game reloads).
-    fn fetch_missing_rp_set(&mut self, mc: &str) {
-        if self.rp_fetch_rx.is_some() {
-            return;
-        }
-        let missing: Vec<String> = self
-            .effects
-            .rp_set
-            .iter()
-            .filter(|s| !crate::effects::rp_cached(s, mc).is_file())
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.rp_fetch_rx = Some(rx);
-        let (mc, ctx) = (mc.to_string(), self.ctx.clone());
-        net::spawn(async move {
-            let res = crate::effects::fetch_set_packs(&net::client(), &mc, &missing).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
-            if let Some(ctx) = ctx {
-                ctx.request_repaint();
-            }
-        });
     }
 
     pub fn start_effects_mod_install(&mut self, targets: Vec<crate::effects::EffectModSpec>) {
@@ -2740,20 +2708,6 @@ impl Launcher {
             }
         }
 
-        if let Some(rx) = self.rp_fetch_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(res) => {
-                    self.rp_fetch_rx = None;
-                    match res {
-                        Ok(_) => self.apply_effects_now(false),
-                        Err(e) => self.effects_status = Some((false, format!("Ресурспаки не скачались: {e}"))),
-                    }
-                }
-                Err(TryRecvError::Empty) => busy = true,
-                Err(TryRecvError::Disconnected) => self.rp_fetch_rx = None,
-            }
-        }
-
         if let Some(rx) = self.detail_rx.as_ref() {
             match rx.try_recv() {
                 Ok(mut res) => {
@@ -2894,6 +2848,9 @@ impl Launcher {
         }
 
         let running = self.shared.is_game_running();
+        if self.was_running && !running && self.effects_panel.as_ref().map(|p| p.over_game).unwrap_or(false) {
+            self.close_effects_panel(ctx);
+        }
         if self.was_running && !running {
             if let Some(crash) = self.shared.last_crash() {
                 self.toast(crash.title);
@@ -2962,6 +2919,15 @@ impl Launcher {
 
         // Automation hotkey / live Minecraft status sync
         self.auto_snap = self.automation.snapshot();
+        if self.auto_snap.panel_seq != self.auto_seen_panel_seq {
+            self.auto_seen_panel_seq = self.auto_snap.panel_seq;
+            // In the launcher Right Shift also types capitals: not while a
+            // text field has the keyboard.
+            let typing = ctx.egui_wants_keyboard_input();
+            if self.auto_snap.panel_from_game || !typing {
+                self.toggle_effects_panel(ctx, self.auto_snap.panel_from_game);
+            }
+        }
         if self.auto_snap.reload_seq != self.auto_seen_reload_seq {
             self.auto_seen_reload_seq = self.auto_snap.reload_seq;
             self.effects_status = Some((true, "Применено в игре · ресурсы перезагружены".into()));
@@ -3027,7 +2993,7 @@ impl Launcher {
             }
         }
 
-        if self.tab == Tab::Effects && (self.effects.anti_afk || self.effects.autoclicker) && self.auto_snap.mc_running {
+        if self.effects_panel.is_some() && (self.effects.anti_afk || self.effects.autoclicker) && self.auto_snap.mc_running {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
@@ -3505,7 +3471,8 @@ impl Launcher {
             CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 18,
+                // Concentric with the slab: the rail sits 1 px inside it.
+                sw: theme::window_radius(ui.ctx()).saturating_sub(1),
                 se: 0,
             },
             Color32::from_rgba_unmultiplied(255, 255, 255, 5),
@@ -3588,6 +3555,36 @@ impl Launcher {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
         }
+        // Effects live on Right Shift (over the game); this row opens the
+        // same panel in the window and teaches the key.
+        {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 24.0, 38.0), Sense::click());
+            let rect = rect.translate(Vec2::new(12.0, 0.0));
+            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+            if hover > 0.01 {
+                ui.painter().rect_filled(rect, CornerRadius::same(10), skin.hover().gamma_multiply(hover));
+            }
+            let tint = theme::lerp_color(skin.dim(), skin.ink(), hover);
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(Pos2::new(rect.left() + 25.0, rect.center().y).round(), Vec2::splat(17.0)),
+                Icon::Effects,
+                tint,
+                1.5,
+            );
+            ui.painter().text(Pos2::new(rect.left() + 46.0, rect.center().y).round(), Align2::LEFT_CENTER, "Эффекты", theme::body(13.5), tint);
+            let key = Rect::from_min_size(Pos2::new(rect.right() - 58.0, rect.center().y - 9.0).round(), Vec2::new(48.0, 18.0));
+            ui.painter().rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, skin.line()), egui::StrokeKind::Inside);
+            ui.painter().text(key.center(), Align2::CENTER_CENTER, "R-SHIFT", theme::mono(7.5), skin.faint());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.on_hover_text("Эффекты, автокликер и Анти-АФК. В игре — правый Shift: панель откроется поверх Minecraft").clicked() {
+                let ctx = ui.ctx().clone();
+                self.open_effects_panel(&ctx, false);
+            }
+        }
+
         if let Some(t) = go {
             if self.tab == t && t == Tab::Mods {
                 // A second click on «Моды» closes an open project card.
@@ -3737,7 +3734,7 @@ impl Launcher {
         }
         let full = ui.max_rect();
         ui.painter()
-            .rect_filled(full, CornerRadius::same(18), Color32::from_rgba_unmultiplied(8, 8, 10, 252));
+            .rect_filled(full, CornerRadius::same(theme::window_radius(ui.ctx())), Color32::from_rgba_unmultiplied(8, 8, 10, 252));
 
         let size = Vec2::new(480.0, 260.0);
         let rect = Rect::from_center_size(full.center(), size);
@@ -4504,6 +4501,10 @@ impl Launcher {
             if self.about_at.take().is_some() {
                 return;
             }
+            if self.effects_panel.is_some() {
+                self.close_effects_panel(ctx);
+                return;
+            }
             self.confirm_delete = None;
             self.confirm_uninstall = false;
             self.confirm_reset = false;
@@ -4575,7 +4576,9 @@ impl Launcher {
             }
         }
         if find {
-            if !matches!(self.tab, Tab::Mods | Tab::Versions | Tab::Build) {
+            if self.tab == Tab::Play {
+                self.version_picker_open = true;
+            } else if !matches!(self.tab, Tab::Mods | Tab::Build) {
                 self.go(Tab::Mods);
                 self.mods_page = 0;
             } else if self.tab == Tab::Mods {
@@ -4586,7 +4589,6 @@ impl Launcher {
         }
         if refresh {
             match self.tab {
-                Tab::Versions => minecraft::spawn_manifest(self.shared.clone()),
                 Tab::Mods => {
                     if self.mods_page == 0 {
                         self.search.reset();
@@ -4892,16 +4894,26 @@ impl Launcher {
                 Color32::WHITE,
             );
         }
+        let radius = theme::window_radius(&ctx);
         ui.painter()
-            .rect_filled(full, CornerRadius::same(18), skin.base());
+            .rect_filled(full, CornerRadius::same(radius), skin.base());
         ui.painter().rect_stroke(
             full,
-            CornerRadius::same(18),
+            CornerRadius::same(radius),
             Stroke::new(1.0, skin.line_soft()),
             egui::StrokeKind::Inside,
         );
 
         let inner = full.shrink(1.0);
+        if self.effects_panel.is_some() {
+            let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+            self.draw_effects_panel(&mut panel_ui, &skin);
+            self.draw_toasts(&ctx, &skin);
+            if self.effects_panel.as_ref().map(|p| !p.over_game).unwrap_or(false) {
+                self.resize_edges(ui);
+            }
+            return;
+        }
         let mut root = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
@@ -4970,10 +4982,8 @@ impl Launcher {
                 }
                 match self.tab {
                     Tab::Play => self.view_play(ui, &skin),
-                    Tab::Versions => self.view_versions(ui, &skin),
                     Tab::Build => self.view_build(ui, &skin),
                     Tab::Mods => self.view_mods(ui, &skin),
-                    Tab::Effects => self.view_effects(ui, &skin),
                     Tab::Server => self.view_server(ui, &skin),
                     Tab::Settings => self.view_settings(ui, &skin),
                 }
