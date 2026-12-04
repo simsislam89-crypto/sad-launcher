@@ -42,6 +42,9 @@ pub struct Shared {
     pub game_log: Mutex<VecDeque<String>>,
     pub game_log_path: Mutex<Option<PathBuf>>,
     pub last_crash: Mutex<Option<CrashInfo>>,
+    /// Folder and Minecraft release of the game that was started last:
+    /// effects go there while it runs, whatever build is active now.
+    pub game_target: Mutex<Option<(PathBuf, String)>>,
     /// Missing mod dependencies the running game reported:
     /// (ids, (id, requested by) pairs, when last updated).
     pub missing_mods: Mutex<Option<(Vec<String>, Vec<(String, String)>, Instant)>>,
@@ -74,6 +77,7 @@ impl Shared {
             game_log: Mutex::new(VecDeque::new()),
             game_log_path: Mutex::new(None),
             last_crash: Mutex::new(None),
+            game_target: Mutex::new(None),
             missing_mods: Mutex::new(None),
             mc_running: AtomicBool::new(false),
             mc_busy: AtomicBool::new(false),
@@ -147,6 +151,25 @@ impl Shared {
 
     pub fn is_game_running(&self) -> bool {
         self.game_running.load(Ordering::Relaxed)
+    }
+
+    pub fn set_game_target(&self, instance: PathBuf, mc: String) {
+        if let Ok(mut g) = self.game_target.lock() {
+            *g = Some((instance, mc));
+        }
+    }
+
+    /// (folder, release) of the running game, if one runs.
+    pub fn running_game_target(&self) -> Option<(PathBuf, String)> {
+        // Live tests: a game started by the test harness, not by this
+        // window — `MADRID_DEV_TARGET=<folder>|<release>`.
+        if let Some((dir, mc)) = std::env::var("MADRID_DEV_TARGET").ok().and_then(|v| v.split_once('|').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            return Some((PathBuf::from(dir), mc));
+        }
+        if !self.is_game_running() {
+            return None;
+        }
+        self.game_target.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn game_pid(&self) -> u32 {

@@ -356,6 +356,11 @@ pub fn progress_bar(ui: &mut Ui, skin: &Skin, frac: f32) {
     ui.painter().rect_filled(fill, radius, skin.ink());
 }
 
+/// Slider groove: darker than [`Skin::card`].
+pub fn slider_groove() -> Color32 {
+    Color32::from_rgb(6, 6, 8)
+}
+
 pub fn slider(ui: &mut Ui, skin: &Skin, value: &mut f32, min: f32, max: f32) -> Response {
     let width = ui.available_width().min(260.0);
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click_and_drag());
@@ -373,33 +378,25 @@ pub fn slider(ui: &mut Ui, skin: &Skin, value: &mut f32, min: f32, max: f32) -> 
         }
     }
     let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-    let knob_x = x0 + (x1 - x0) * t;
+    let knob_x = (x0 + (x1 - x0) * t).round();
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.dragged(), 0.12);
-    ui.painter().line_segment(
-        [Pos2::new(x0, track_y), Pos2::new(x1, track_y)],
-        Stroke::new(4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
-    );
-    ui.painter().line_segment(
-        [Pos2::new(x0, track_y), Pos2::new(knob_x, track_y)],
-        Stroke::new(4.0, skin.ink()),
-    );
+    let p = ui.painter();
+    // A groove darker than the card it sits on, with an edge: the track
+    // reads as a slot, not a hairline (was: 4 px of 15 % white).
+    let groove = Rect::from_min_max(Pos2::new(x0 - 2.0, track_y - 5.0), Pos2::new(x1 + 2.0, track_y + 5.0)).round();
+    p.rect_filled(groove, egui::CornerRadius::same(5), slider_groove());
+    p.rect_stroke(groove, egui::CornerRadius::same(5), Stroke::new(1.0, skin.line()), egui::StrokeKind::Inside);
+    let filled = Rect::from_min_max(Pos2::new(groove.left() + 2.0, track_y - 3.0), Pos2::new(knob_x.max(groove.left() + 6.0), track_y + 3.0)).round();
+    p.rect_filled(filled, egui::CornerRadius::same(3), theme::lerp_color(skin.dim(), skin.ink(), 0.6 + 0.4 * hover));
     if hover > 0.01 {
-        ui.painter().circle_filled(
+        p.circle_filled(
             Pos2::new(knob_x, track_y),
-            10.5,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * hover) as u8),
+            12.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }
-    ui.painter().circle_filled(
-        Pos2::new(knob_x, track_y),
-        7.0,
-        skin.ink(),
-    );
-    ui.painter().circle_stroke(
-        Pos2::new(knob_x, track_y),
-        7.0,
-        Stroke::new(1.5, skin.black()),
-    );
+    p.circle_filled(Pos2::new(knob_x, track_y), 8.0, skin.ink());
+    p.circle_stroke(Pos2::new(knob_x, track_y), 8.0, Stroke::new(2.0, slider_groove()));
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -411,8 +408,11 @@ pub fn toggle(ui: &mut Ui, skin: &Skin, on: &mut bool) -> Response {
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.16);
     let radius = 12.0;
-    let bg = theme::lerp_color(skin.fill_strong(), skin.ink(), t);
+    // Off: the same dark groove as sliders, with an edge — visible on the
+    // solid card (was 12 % white: only the knob showed).
+    let bg = theme::lerp_color(slider_groove(), skin.ink(), t);
     ui.painter().rect_filled(rect, egui::CornerRadius::same(12), bg);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(12), Stroke::new(1.0, skin.line().gamma_multiply(1.0 - t)), egui::StrokeKind::Inside);
     let knob_x = rect.left() + radius + (rect.width() - 2.0 * radius) * t;
     ui.painter().circle_filled(
         Pos2::new(knob_x, rect.center().y),

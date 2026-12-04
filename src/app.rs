@@ -491,51 +491,6 @@ impl BuildTask {
     }
 }
 
-pub enum EffectsModMsg {
-    Stage(String),
-    Finished(Result<(Vec<String>, Vec<String>), String>),
-}
-
-pub struct EffectsModTask {
-    pub stage: String,
-    pub finished: bool,
-    pub installed: Vec<String>,
-    pub missing: Vec<String>,
-    pub error: Option<String>,
-    pub cancel: Arc<AtomicBool>,
-    rx: Receiver<EffectsModMsg>,
-}
-
-impl EffectsModTask {
-    pub fn pump(&mut self) -> bool {
-        let mut active = false;
-        loop {
-            match self.rx.try_recv() {
-                Ok(EffectsModMsg::Stage(s)) => {
-                    self.stage = s;
-                    active = true;
-                }
-                Ok(EffectsModMsg::Finished(Ok((ins, mis)))) => {
-                    self.installed = ins;
-                    self.missing = mis;
-                    self.finished = true;
-                    return false;
-                }
-                Ok(EffectsModMsg::Finished(Err(e))) => {
-                    self.error = Some(e);
-                    self.finished = true;
-                    return false;
-                }
-                Err(TryRecvError::Empty) => return active,
-                Err(TryRecvError::Disconnected) => {
-                    self.finished = true;
-                    return false;
-                }
-            }
-        }
-    }
-}
-
 /// What the last update check said (shown next to «Проверить обновления»).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateStatus {
@@ -747,10 +702,6 @@ pub struct Launcher {
     pub effects_dirty: bool,
     /// Settings changed but config.json not yet written (slider drag).
     pub cfg_dirty: bool,
-    /// options.txt / SadEffects.zip check for the Effects tab: re-read at
-    /// most once a second or when the settings change, not every frame.
-    effects_applied: Option<(PathBuf, crate::effects::EffectsConfig, Instant, crate::effects::AppliedState)>,
-    pub effects_mod_task: Option<EffectsModTask>,
     pub automation: crate::automation::AutomationHandle,
     pub auto_snap: crate::automation::AutomationSnapshot,
     auto_seen_toggle_seq: u64,
@@ -758,6 +709,8 @@ pub struct Launcher {
     auto_seen_panel_seq: u64,
     /// Effects panel (Right Shift), over the game or in the window.
     pub effects_panel: Option<crate::views::panel::EffectsPanel>,
+    /// Panel tab: effects or automation.
+    pub effects_tab: u8,
     pub bind_capture: Option<crate::automation::BindTarget>,
     // first-run nickname screen
     pub nick_buf: String,
@@ -1334,16 +1287,15 @@ impl Launcher {
             focus_search: false,
             effects: initial_effects,
             effects_status: None,
-            effects_applied: None,
             effects_dirty: false,
             cfg_dirty: false,
-            effects_mod_task: None,
             automation,
             auto_snap,
             auto_seen_toggle_seq: 0,
             auto_seen_reload_seq: 0,
             auto_seen_panel_seq: 0,
             effects_panel: None,
+            effects_tab: crate::views::effects::TAB_EFFECTS,
             bind_capture: None,
             nick_buf: String::new(),
             build_selected_id: String::new(),
@@ -1392,8 +1344,13 @@ impl Launcher {
                     Tab::Play
                 }
                 "build" => Tab::Build,
-                "effects" => {
+                // Developer screenshots of the panel (in the game it opens on
+                // Right Shift only).
+                "effects" | "automation" => {
                     app.effects_panel = Some(crate::views::panel::EffectsPanel::in_window());
+                    if tab == "automation" {
+                        app.effects_tab = crate::views::effects::TAB_AUTOMATION;
+                    }
                     Tab::Play
                 }
                 "server" => Tab::Server,
@@ -1526,7 +1483,6 @@ impl Launcher {
 
     pub fn invalidate_profile_state(&mut self) {
         self.shared.set_cfg(self.cfg.clone());
-        self.effects_applied = None;
         self.shared.set_last_crash(None);
     }
 
@@ -2083,26 +2039,22 @@ impl Launcher {
         }
     }
 
-    /// Cached [`crate::effects::inspect_instance_applied`] for the active build.
-    pub fn effects_applied_state(&mut self) -> crate::effects::AppliedState {
-        let instance = self.cfg.instance_dir();
-        if let Some((dir, cfg, at, state)) = &self.effects_applied {
-            if *dir == instance && *cfg == self.effects && at.elapsed() < Duration::from_secs(1) {
-                return *state;
-            }
-        }
-        let state = crate::effects::inspect_instance_applied(&instance, &self.effects);
-        self.effects_applied = Some((instance, self.effects.clone(), Instant::now(), state));
-        state
+    /// Minecraft release the effects are made for: the running game's,
+    /// otherwise the active build's.
+    pub fn effects_mc(&self) -> String {
+        self.shared.running_game_target().map(|(_, mc)| mc).unwrap_or_else(|| self.active_spec().mc)
     }
 
     pub fn apply_effects_now(&mut self, notify: bool) {
-        self.effects_applied = None;
-        let instance = self.cfg.instance_dir();
-        let spec = self.active_spec();
+        // The running game's own folder and release (the active build may
+        // have changed since it started); otherwise the active build.
+        let (instance, mc) = self
+            .shared
+            .running_game_target()
+            .unwrap_or_else(|| (self.cfg.instance_dir(), self.active_spec().mc));
         let mc_running = self.auto_snap.mc_running || self.shared.is_game_running();
-        let jar = crate::effects::client_jar(&self.cfg, &spec.mc);
-        match crate::effects::apply_to_instance(&instance, &spec.mc, &self.effects, jar.as_deref()) {
+        let jar = crate::effects::client_jar(&self.cfg, &mc);
+        match crate::effects::apply_to_instance(&instance, &mc, &self.effects, jar.as_deref()) {
             Ok(rep) => {
                 // Live: the running game reloads the pack (F3+T sent by the
                 // launcher) the moment the player is back in it.
@@ -2130,54 +2082,6 @@ impl Launcher {
                 }
             }
         }
-    }
-
-    pub fn start_effects_mod_install(&mut self, targets: Vec<crate::effects::EffectModSpec>) {
-        if targets.is_empty() {
-            self.toast("Подходящие моды уже установлены");
-            return;
-        }
-        if self.effects_mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
-            self.toast("Скачивание модов эффектов уже идёт");
-            return;
-        }
-        let Some(ctx) = self.ctx.clone() else {
-            return;
-        };
-        let cfg = self.cfg.clone();
-        let spec = self.active_spec();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel.clone();
-        net::spawn(async move {
-            let client = net::client();
-            let ctx_cb = ctx.clone();
-            let tx_cb = tx.clone();
-            let res = crate::effects::install_effect_mods(
-                &client,
-                &cfg,
-                &spec,
-                targets,
-                &cancel_bg,
-                move |stage| {
-                    let _ = tx_cb.send(EffectsModMsg::Stage(stage));
-                    ctx_cb.request_repaint();
-                },
-            )
-            .await
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(EffectsModMsg::Finished(res));
-            ctx.request_repaint();
-        });
-        self.effects_mod_task = Some(EffectsModTask {
-            stage: "Подбор модов на Modrinth…".into(),
-            finished: false,
-            installed: Vec::new(),
-            missing: Vec::new(),
-            error: None,
-            cancel,
-            rx,
-        });
     }
 
     pub fn start_mod_install(&mut self, ctx: &egui::Context, hit: ModHit) {
@@ -2882,50 +2786,19 @@ impl Launcher {
         }
         self.was_mc_running = mc_running;
 
-        let mut eff_mod_done = false;
-        if let Some(task) = self.effects_mod_task.as_mut() {
-            let active = task.pump();
-            if task.finished {
-                eff_mod_done = true;
-            } else {
-                busy |= active;
-            }
-        }
-        if eff_mod_done {
-            if let Some(task) = self.effects_mod_task.take() {
-                self.touch_mods();
-                if let Some(err) = task.error {
-                    self.effects_status = Some((false, err.clone()));
-                    self.toast(err);
-                } else if !task.installed.is_empty() {
-                    let restart_note = if self.auto_snap.mc_running {
-                        " · Перезапусти Minecraft для включения новых модов"
-                    } else {
-                        ""
-                    };
-                    let mut msg = format!("Моды установлены: {}{}", task.installed.join(", "), restart_note);
-                    if !task.missing.is_empty() {
-                        msg.push_str(&format!(" (не найдено: {})", task.missing.len()));
-                    }
-                    self.effects_status = Some((true, msg.clone()));
-                    self.toast(msg);
-                } else if !task.missing.is_empty() {
-                    let msg = format!("Не нашлись версии для сборки: {}", task.missing.join(", "));
-                    self.effects_status = Some((false, msg.clone()));
-                    self.toast(msg);
-                }
-            }
-        }
 
         // Automation hotkey / live Minecraft status sync
         self.auto_snap = self.automation.snapshot();
         if self.auto_snap.panel_seq != self.auto_seen_panel_seq {
             self.auto_seen_panel_seq = self.auto_snap.panel_seq;
-            // In the launcher Right Shift also types capitals: not while a
-            // text field has the keyboard.
+            // Effects live in the game: Right Shift there opens the panel;
+            // in the launcher it only closes an open panel (and never while
+            // a text field takes the keyboard — Shift types capitals).
             let typing = ctx.egui_wants_keyboard_input();
-            if self.auto_snap.panel_from_game || !typing {
-                self.toggle_effects_panel(ctx, self.auto_snap.panel_from_game);
+            if self.auto_snap.panel_from_game {
+                self.toggle_effects_panel(ctx, true);
+            } else if self.effects_panel.is_some() && !typing {
+                self.close_effects_panel(ctx);
             }
         }
         if self.auto_snap.reload_seq != self.auto_seen_reload_seq {
@@ -3555,36 +3428,6 @@ impl Launcher {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
         }
-        // Effects live on Right Shift (over the game); this row opens the
-        // same panel in the window and teaches the key.
-        {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 24.0, 38.0), Sense::click());
-            let rect = rect.translate(Vec2::new(12.0, 0.0));
-            let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-            if hover > 0.01 {
-                ui.painter().rect_filled(rect, CornerRadius::same(10), skin.hover().gamma_multiply(hover));
-            }
-            let tint = theme::lerp_color(skin.dim(), skin.ink(), hover);
-            icons::paint(
-                ui.painter(),
-                Rect::from_center_size(Pos2::new(rect.left() + 25.0, rect.center().y).round(), Vec2::splat(17.0)),
-                Icon::Effects,
-                tint,
-                1.5,
-            );
-            ui.painter().text(Pos2::new(rect.left() + 46.0, rect.center().y).round(), Align2::LEFT_CENTER, "Эффекты", theme::body(13.5), tint);
-            let key = Rect::from_min_size(Pos2::new(rect.right() - 58.0, rect.center().y - 9.0).round(), Vec2::new(48.0, 18.0));
-            ui.painter().rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, skin.line()), egui::StrokeKind::Inside);
-            ui.painter().text(key.center(), Align2::CENTER_CENTER, "R-SHIFT", theme::mono(7.5), skin.faint());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.on_hover_text("Эффекты, автокликер и Анти-АФК. В игре — правый Shift: панель откроется поверх Minecraft").clicked() {
-                let ctx = ui.ctx().clone();
-                self.open_effects_panel(&ctx, false);
-            }
-        }
-
         if let Some(t) = go {
             if self.tab == t && t == Tab::Mods {
                 // A second click on «Моды» closes an open project card.
@@ -4894,9 +4737,19 @@ impl Launcher {
                 Color32::WHITE,
             );
         }
-        let radius = theme::window_radius(&ctx);
-        ui.painter()
-            .rect_filled(full, CornerRadius::same(radius), skin.base());
+        let radius = if self.effects_panel.is_some() {
+            crate::views::panel::PANEL_RADIUS
+        } else {
+            theme::window_radius(&ctx)
+        };
+        // Over the game the panel is solid: the paused game's menu must not
+        // show through it.
+        let slab = if self.effects_panel.as_ref().map(|p| p.over_game).unwrap_or(false) {
+            Color32::from_rgba_unmultiplied(8, 8, 10, 250)
+        } else {
+            skin.base()
+        };
+        ui.painter().rect_filled(full, CornerRadius::same(radius), slab);
         ui.painter().rect_stroke(
             full,
             CornerRadius::same(radius),

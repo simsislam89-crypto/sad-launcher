@@ -6,7 +6,7 @@
 
 use crate::effects::EffectsConfig;
 use crate::shared::Shared;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,8 @@ struct RuntimeConfig {
     /// F3+T is owed to the game; keys packed as `modifier << 16 | key`.
     reload_pending: AtomicBool,
     reload_keys: AtomicU32,
+    /// The panel closed: give the game window back (0 = nothing owed).
+    return_hwnd: AtomicUsize,
 }
 
 impl RuntimeConfig {
@@ -226,6 +228,7 @@ impl RuntimeConfig {
             stop: AtomicBool::new(false),
             reload_pending: AtomicBool::new(false),
             reload_keys: AtomicU32::new(0),
+            return_hwnd: AtomicUsize::new(0),
         }
     }
 }
@@ -278,6 +281,15 @@ impl AutomationHandle {
             .store(parse_bind_vk(&cfg.autoclicker_bind).unwrap_or(0) as u32, Ordering::Relaxed);
     }
 
+    /// The effects panel closed over the game: focus the game window again
+    /// and, if losing focus opened its pause menu (cursor not captured —
+    /// it was captured when Right Shift was pressed), close that menu with
+    /// Esc so the next Right Shift works at once and the player is back in
+    /// the world.
+    pub fn return_to_game(&self, hwnd: usize) {
+        self.rt.return_hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
     /// The effects pack changed: make the running game reload it (F3+T).
     /// Sent as soon as the game is being played — focused, cursor captured,
     /// no menu open — because Minecraft 26.x (SDL) takes keys only in focus
@@ -321,8 +333,27 @@ fn worker_loop(
     let mut prev_panel_down = false;
     let mut panel_seq = 0u64;
     let mut panel_from_game = false;
+    // (game window, when asked, focus already given back)
+    let mut returning: Option<(usize, Instant, bool)> = None;
 
     while !rt.stop.load(Ordering::Relaxed) {
+        let asked = rt.return_hwnd.swap(0, Ordering::Relaxed);
+        if asked != 0 {
+            returning = Some((asked, Instant::now(), false));
+        }
+        if let Some((hwnd, since, focused)) = returning {
+            let t = since.elapsed();
+            if !focused && t >= Duration::from_millis(120) {
+                // After the launcher has minimized itself.
+                platform::focus_hwnd(hwnd);
+                returning = Some((hwnd, since, true));
+            } else if focused && t >= Duration::from_millis(700) {
+                if platform::is_foreground(hwnd) && !platform::cursor_captured(hwnd) {
+                    platform::send_key_focused(VK_ESCAPE);
+                }
+                returning = None;
+            }
+        }
         let capturing = rt.capturing_bind.load(Ordering::Relaxed);
 
         // Global hotkey edges (F6 / F7 / custom binds)
@@ -508,6 +539,8 @@ fn worker_loop(
 
         let sleep_ms = if clicking {
             (click_ms / 2).clamp(1, 15)
+        } else if returning.is_some() {
+            20
         } else if ac_has_bind(&rt) || mc_running || platform::foreground_is_self() {
             // A hotkey press (binds, Right Shift) must still be caught
             // (~40 ms is a short tap).
@@ -526,6 +559,7 @@ fn worker_loop(
 
 /// Right Shift opens and closes the effects panel.
 pub const PANEL_VK: u16 = 0xA1;
+const VK_ESCAPE: u16 = 0x1B;
 
 /// Where a Right Shift press counts: in the game only while playing in
 /// the world (cursor captured — never in chat, inventory or menus, where
@@ -538,11 +572,6 @@ pub fn panel_press_target(mc_focused: bool, mc_captured: bool, self_focused: boo
     } else {
         None
     }
-}
-
-/// Brings a window (the game) back to the front, restoring it if minimized.
-pub fn focus_window(hwnd: usize) {
-    platform::focus_hwnd(hwnd);
 }
 
 fn ac_has_bind(rt: &RuntimeConfig) -> bool {
@@ -759,7 +788,25 @@ mod platform {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// One key press into the focused window (scan code, as the game
+    /// reads it).
+    pub(super) fn send_key_focused(vk: u16) {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+        let key = |flags| WinInput {
+            input_type: INPUT_KEYBOARD,
+            u: InputUnion { ki: KeybdInput { w_vk: vk, w_scan: scan, dw_flags: flags, time: 0, dw_extra_info: 0 } },
+        };
+        let sz = std::mem::size_of::<WinInput>() as i32;
+        // SAFETY: valid INPUT structs of the declared size.
+        unsafe {
+            SendInput(1, &key(KEYEVENTF_SCANCODE), sz);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        unsafe {
+            SendInput(1, &key(KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP), sz);
+        }
+    }
+
     pub(super) fn is_foreground(hwnd: usize) -> bool {
         hwnd != 0 && unsafe { GetForegroundWindow() } as usize == hwnd
     }
@@ -1064,6 +1111,12 @@ mod platform {
     }
 
     pub(super) fn focus_hwnd(_hwnd: usize) {}
+
+    pub(super) fn send_key_focused(_vk: u16) {}
+
+    pub(super) fn is_foreground(_hwnd: usize) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

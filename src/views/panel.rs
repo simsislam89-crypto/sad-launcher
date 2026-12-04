@@ -11,8 +11,10 @@ use egui::{Align, Align2, Layout, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::time::Instant;
 
 /// Compact panel size over the game, in points.
-const PANEL_W: f32 = 760.0;
-const PANEL_H: f32 = 660.0;
+const PANEL_W: f32 = 900.0;
+const PANEL_H: f32 = 780.0;
+/// Corner radius of the panel window: sharper than the launcher's 18.
+pub const PANEL_RADIUS: u8 = 6;
 /// The launcher's normal minimum size (main.rs).
 const NORMAL_MIN: Vec2 = Vec2::new(960.0, 620.0);
 const PANEL_MIN: Vec2 = Vec2::new(520.0, 420.0);
@@ -112,7 +114,9 @@ impl Launcher {
         if panel.was_minimized && self.shared.is_game_running() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        crate::automation::focus_window(panel.mc_hwnd);
+        // The worker focuses the game after the launcher is minimized and
+        // closes the pause menu that losing focus opened.
+        self.automation.return_to_game(panel.mc_hwnd);
     }
 
     /// Writes pending effect changes and applies them (the game reloads
@@ -189,9 +193,9 @@ mod tests {
 
     #[test]
     fn panel_sits_inside_the_game_window() {
-        // 1920×1080 game at 100 %: 760×660 in the middle.
+        // 1920×1080 game at 100 %: 900×780 in the middle.
         let r = panel_rect_over((0, 0, 1920, 1080), 1.0);
-        assert_eq!(r.size(), Vec2::new(760.0, 660.0));
+        assert_eq!(r.size(), Vec2::new(900.0, 780.0));
         assert_eq!(r.center(), Pos2::new(960.0, 540.0));
         // 150 % scaling: points, not pixels.
         let r = panel_rect_over((0, 0, 1920, 1080), 1.5);

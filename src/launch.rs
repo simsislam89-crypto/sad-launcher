@@ -119,6 +119,7 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
     minecraft::ensure_layout(&game);
     let instance = cfg.instance_dir();
     let _ = std::fs::create_dir_all(instance.join("mods"));
+    shared.set_game_target(instance.clone(), minecraft::describe_version(&game, id).1);
 
     shared.game_stopped_by_user.store(false, Ordering::SeqCst);
     shared.set_last_crash(None);

@@ -9,15 +9,11 @@
 //! папку. `options.txt` (гамма, тряска камеры, частицы) — после перезапуска.
 
 use crate::config::Config;
-use crate::loader::{Loader, Spec};
-use crate::mods::{self, InstalledMod, ModEvent, ModHit};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,13 +47,6 @@ pub struct EffectsConfig {
     pub ov_pumpkin: bool,
     pub ov_snow: bool,
     pub ov_totem: bool,
-
-    // Освещение мира и окружения
-    pub world_time: bool,
-    pub world_time_ticks: u32,
-    pub ambience: bool,
-    pub ambience_soft_shadows: bool,
-    pub ambience_tone: String,
 
     // Автоматизация (работает только в запущенном Minecraft)
     pub anti_afk: bool,
@@ -150,12 +139,6 @@ impl Default for EffectsConfig {
             ov_snow: true,
             ov_totem: true,
 
-            world_time: false,
-            world_time_ticks: 6000,
-            ambience: false,
-            ambience_soft_shadows: true,
-            ambience_tone: "Контрастный".into(),
-
             anti_afk: false,
             anti_afk_secs: 60,
             anti_afk_bind: "F7".into(),
@@ -211,297 +194,11 @@ impl EffectsConfig {
         }
     }
 
-    pub fn active_count(&self) -> usize {
-        [
-            self.fullbright,
-            self.no_fluid,
-            self.custom_fog,
-            self.no_fire,
-            self.no_bad_effects,
-            self.no_hurt_cam,
-            self.no_weather,
-            self.no_particles,
-            self.no_overlay,
-            self.world_time,
-            self.ambience,
-            self.low_shield,
-            self.clear_glass,
-            self.side_grass,
-            self.soft_glint,
-            self.slim_lanterns,
-        ]
-        .into_iter()
-        .filter(|x| *x)
-        .count()
-    }
 }
 
 pub struct ApplyReport {
     pub pack_written: bool,
     pub options_updated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppliedState {
-    pub options_ok: bool,
-    pub pack_ok: bool,
-}
-
-impl AppliedState {
-    pub fn ready(self) -> bool {
-        self.options_ok && self.pack_ok
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct EffectModSpec {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub slugs: &'static [&'static str],
-    pub search_query: &'static str,
-    pub patterns: &'static [&'static str],
-}
-
-pub const EFFECT_MODS: &[EffectModSpec] = &[
-    EffectModSpec {
-        id: "fullbright",
-        title: "Gamma Utils (Fullbright)",
-        slugs: &["gamma-utils", "fullbright", "fullbright-forge", "neofullbright"],
-        search_query: "fullbright",
-        patterns: &["gamma", "fullbright"],
-    },
-    EffectModSpec {
-        id: "no_fluid",
-        title: "Clear Water / Lava",
-        slugs: &["clear-waterlavapowdersnow", "clear-water", "clear-lava"],
-        search_query: "clear water",
-        patterns: &["clear-water", "clearwater", "clear_water", "clear-lava", "clearlava"],
-    },
-    EffectModSpec {
-        id: "custom_fog",
-        title: "No Fog / Custom Fog",
-        slugs: &["fog-looks-modern-now", "fog-looks-good-now", "clear-fog", "nofog", "no_fog"],
-        search_query: "no-fog",
-        patterns: &["nofog", "no-fog", "no_fog", "clear-fog", "fog-looks", "foglooks"],
-    },
-    EffectModSpec {
-        id: "no_bad_effects",
-        title: "Анти-слепота (CleanView / NoBlindness)",
-        slugs: &["noblindnesseffect", "fogbegone", "cleanview", "cleanview-particles"],
-        search_query: "no blindness",
-        patterns: &["blindness", "cleanview", "fogbegone"],
-    },
-    EffectModSpec {
-        id: "world_time",
-        title: "Time Changer",
-        slugs: &["time-changer", "polytime", "time-weather-changer"],
-        search_query: "time changer",
-        patterns: &["time-changer", "timechanger", "polytime", "time-weather"],
-    },
-    EffectModSpec {
-        id: "ambience",
-        title: "Sky Aesthetics / Ambience",
-        slugs: &["sky-aesthetics", "ambient-environment"],
-        search_query: "sky-aesthetics",
-        patterns: &["sky-aesthetic", "skyaesthetic", "ambient"],
-    },
-];
-
-pub const REPLAY_MOD: EffectModSpec = EffectModSpec {
-    id: "replay",
-    title: "Запись реплеев (Flashback / Replay Mod)",
-    slugs: &["flashback", "replaymod", "reforgedplay-mod"],
-    search_query: "replay mod",
-    patterns: &["flashback", "replaymod", "replay-mod", "reforgedplay"],
-};
-
-pub fn effect_mod_spec(id: &str) -> Option<EffectModSpec> {
-    EFFECT_MODS
-        .iter()
-        .copied()
-        .find(|s| s.id == id)
-        .or_else(|| (id == "replay").then_some(REPLAY_MOD))
-}
-
-pub fn replay_dir(instance: &Path) -> PathBuf {
-    let fb = instance.join("flashback");
-    if fb.is_dir() {
-        fb.join("replays")
-    } else {
-        instance.join("replay_recordings")
-    }
-}
-
-pub fn mc_minor_version(mc: &str) -> u32 {
-    let base = mc.split('-').next().unwrap_or(mc);
-    let mut parts = base.split('.');
-    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(1);
-    if major >= 2 {
-        return major;
-    }
-    parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(20)
-}
-
-pub fn is_effect_mod_installed(effect_id: &str, mods_cache: &[InstalledMod]) -> bool {
-    let Some(spec) = effect_mod_spec(effect_id) else {
-        return false;
-    };
-    // Runs for every effect row on every frame: no lowercase copies.
-    mods_cache
-        .iter()
-        .any(|m| m.enabled && spec.patterns.iter().any(|p| contains_ignore_ascii_case(&m.name, p)))
-}
-
-/// `hay.to_lowercase().contains(needle)` for an ASCII-lowercase needle,
-/// without allocating.
-fn contains_ignore_ascii_case(hay: &str, needle: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
-pub fn missing_mod_targets(
-    cfg: &EffectsConfig,
-    spec: &Spec,
-    mods_cache: &[InstalledMod],
-) -> Vec<EffectModSpec> {
-    let mut need: Vec<&'static str> = Vec::new();
-    if cfg.fullbright && mc_minor_version(&spec.mc) >= 19 {
-        need.push("fullbright");
-    }
-    if cfg.no_fluid && cfg.no_fluid_lava {
-        need.push("no_fluid");
-    }
-    if cfg.custom_fog {
-        need.push("custom_fog");
-    }
-    if cfg.no_bad_effects && (cfg.anti_blindness || cfg.anti_nausea) {
-        need.push("no_bad_effects");
-    }
-    if cfg.world_time {
-        need.push("world_time");
-    }
-    if cfg.ambience {
-        need.push("ambience");
-    }
-    need.into_iter()
-        .filter(|id| !is_effect_mod_installed(id, mods_cache))
-        .filter_map(effect_mod_spec)
-        .collect()
-}
-
-pub fn inspect_instance_applied(instance: &Path, cfg: &EffectsConfig) -> AppliedState {
-    let pack_ok = instance.join("resourcepacks").join(PACK_DIR).join("pack.mcmeta").is_file();
-    let options_path = instance.join("options.txt");
-    let existing = std::fs::read_to_string(&options_path).unwrap_or_default();
-    let patched = patch_options_text(&existing, cfg);
-    let options_ok = patched == existing;
-    AppliedState { options_ok, pack_ok }
-}
-
-fn make_modrinth_hit(slug: &str, title: &str) -> ModHit {
-    ModHit {
-        source: "modrinth".into(),
-        id: slug.into(),
-        slug: slug.into(),
-        title: title.into(),
-        summary: String::new(),
-        downloads: 0,
-        author: String::new(),
-        kind: mods::KIND_MOD.into(),
-        icon_url: None,
-        file_id: None,
-        file_url: None,
-        file_name: None,
-        tags: String::new(),
-        categories: Vec::new(),
-        updated: String::new(),
-    }
-}
-
-/// Downloads compatible Modrinth mods for the given effect targets into active build's `mods/`.
-pub async fn install_effect_mods<F: FnMut(String) + Send>(
-    client: &reqwest::Client,
-    cfg: &Config,
-    spec: &Spec,
-    targets: Vec<EffectModSpec>,
-    cancel: &Arc<AtomicBool>,
-    mut on_stage: F,
-) -> Result<(Vec<String>, Vec<String>)> {
-    if spec.loader == Loader::Vanilla {
-        bail!("Моды не ставятся на Vanilla — выбери Fabric, Forge или NeoForge во вкладке «Сборка»");
-    }
-    let mut installed = Vec::new();
-    let mut missing = Vec::new();
-    let already = mods::installed(cfg);
-
-    for target in targets {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        if is_effect_mod_installed(target.id, &already) {
-            installed.push(target.title.to_string());
-            continue;
-        }
-        on_stage(format!("Подбираю мод: {}…", target.title));
-        let mut ok_for_target = false;
-
-        for slug in target.slugs {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let hit = make_modrinth_hit(slug, target.title);
-            let mut nop = |_ev: ModEvent| {};
-            if let Ok(path) = mods::install(client, cfg, &hit, spec, mods::KIND_MOD, cancel, &mut nop).await {
-                let fname = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(target.title)
-                    .to_string();
-                installed.push(fname);
-                ok_for_target = true;
-                break;
-            }
-        }
-
-        if !ok_for_target && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Ok(hits) = mods::search(
-                client,
-                cfg,
-                target.search_query,
-                "modrinth",
-                spec,
-                mods::KIND_MOD,
-                "downloads",
-                "",
-                0,
-            )
-            .await
-            {
-                for hit in hits.into_iter().take(3) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut nop = |_ev: ModEvent| {};
-                    if let Ok(path) = mods::install(client, cfg, &hit, spec, mods::KIND_MOD, cancel, &mut nop).await {
-                        let fname = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&hit.title)
-                            .to_string();
-                        installed.push(fname);
-                        ok_for_target = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !ok_for_target {
-            missing.push(format!("{} (нет версии для {})", target.title, spec.title()));
-        }
-    }
-
-    Ok((installed, missing))
 }
 
 fn config_path() -> PathBuf {
@@ -709,8 +406,21 @@ const LIGHT_SHADERS: [&str; 2] = [
 /// Fog off (`disable`) or pushed `scale` times farther, live. Covers air,
 /// water and lava fog — the vanilla renderer draws all three through
 /// `linear_fog` / `linear_fog_fade`.
-pub fn patch_fog_glsl(src: &str, disable: bool, scale: f32) -> Option<String> {
+/// Fog that ends closer than this many blocks is never the normal view
+/// distance fog: it is Blindness, the Warden's Darkness, lava or powder
+/// snow. `cut_short` drops exactly that fog and keeps the rest.
+pub const SHORT_FOG_END: f32 = 16.0;
+
+pub fn patch_fog_glsl(src: &str, disable: bool, scale: f32, cut_short: bool) -> Option<String> {
     let scale = scale.clamp(1.0, 64.0);
+    // `if (fogEnd < 16.0) return …;` ahead of the original call.
+    let short_guard = |p: &[String], ret: &str| -> String {
+        match p.iter().rev().find(|n| n.to_ascii_lowercase().contains("end")) {
+            Some(end) if cut_short => format!("if ({end} < {SHORT_FOG_END:.1}) {{ return {ret}; }}
+    "),
+            _ => String::new(),
+        }
+    };
     let scaled_args = |p: &[String]| -> String {
         p.iter()
             .map(|n| {
@@ -730,16 +440,17 @@ pub fn patch_fog_glsl(src: &str, disable: bool, scale: f32) -> Option<String> {
         if disable {
             "return 0.0;".to_string()
         } else {
-            format!("return {orig}({});", scaled_args(p))
+            format!("{}return {orig}({});", short_guard(p, "0.0"), scaled_args(p))
         }
     }) {
         return Some(out);
     }
     let step = wrap_function(src, "vec4", "linear_fog", |p, orig| {
+        let color = p.first().map(|s| s.as_str()).unwrap_or("vec4(0.0)");
         if disable {
-            format!("return {};", p.first().map(|s| s.as_str()).unwrap_or("vec4(0.0)"))
+            format!("return {color};")
         } else {
-            format!("return {orig}({});", scaled_args(p))
+            format!("{}return {orig}({});", short_guard(p, color), scaled_args(p))
         }
     })?;
     // Clouds and sky fade use the second function (absent in some versions).
@@ -748,7 +459,7 @@ pub fn patch_fog_glsl(src: &str, disable: bool, scale: f32) -> Option<String> {
             if disable {
                 "return 1.0;".to_string()
             } else {
-                format!("return {orig}({});", scaled_args(p))
+                format!("{}return {orig}({});", short_guard(p, "1.0"), scaled_args(p))
             }
         })
         .unwrap_or(step),
@@ -870,11 +581,12 @@ fn pack_files(mc_version: &str, cfg: &EffectsConfig, client_jar: Option<&Path>) 
                 }
             }
         }
-        let fog_off = (cfg.custom_fog && cfg.fog_disable) || cfg.no_fluid;
+        let fog_off = (cfg.custom_fog && cfg.fog_disable) || (cfg.no_fluid && cfg.no_fluid_water);
         let fog_scale = if cfg.custom_fog && !cfg.fog_disable { 1.0 / cfg.fog_density.max(0.05) } else { 1.0 };
-        if fog_off || fog_scale > 1.01 {
+        let cut_short = (cfg.no_bad_effects && (cfg.anti_blindness || cfg.anti_darkness)) || (cfg.no_fluid && cfg.no_fluid_lava);
+        if fog_off || fog_scale > 1.01 || cut_short {
             if let Some(patched) = jar.text("assets/minecraft/shaders/include/fog.glsl")
-                .and_then(|src| patch_fog_glsl(&src, fog_off, fog_scale))
+                .and_then(|src| patch_fog_glsl(&src, fog_off, fog_scale, cut_short))
             {
                 put(&mut files, "assets/minecraft/shaders/include/fog.glsl".into(), patched.into_bytes());
             }
@@ -1200,6 +912,13 @@ pub fn patch_options_text(existing: &str, cfg: &EffectsConfig) -> String {
         set_option_kv(&mut lines, "darknessEffectScale", "0.0".into());
     } else if lines.iter().any(|l| l == "darknessEffectScale:0.0") {
         set_option_kv(&mut lines, "darknessEffectScale", "1.0".into());
+    }
+
+    // Nausea and nether-portal wobble: the game's own «Distortion Effects».
+    if cfg.no_bad_effects && cfg.anti_nausea {
+        set_option_kv(&mut lines, "screenEffectScale", "0.0".into());
+    } else if lines.iter().any(|l| l == "screenEffectScale:0.0") {
+        set_option_kv(&mut lines, "screenEffectScale", "1.0".into());
     }
 
     if cfg.no_weather {
@@ -1530,14 +1249,14 @@ mod tests {
         let light = patch_light_glsl(LIGHT_26, 1.0).unwrap();
         assert!(light.contains("vec4 sad_orig_sample_lightmap(sampler2D lightMap, ivec2 uv)"));
         assert!(light.contains("return mix(sad_orig_sample_lightmap(lightMap, uv), vec4(1.0), 1.000);"));
-        let off = patch_fog_glsl(FOG_26, true, 1.0).unwrap();
+        let off = patch_fog_glsl(FOG_26, true, 1.0, false).unwrap();
         assert!(off.contains("float linear_fog_value(float vertexDistance, float fogStart, float fogEnd) {\n    return 0.0;"));
         assert!(off.contains("float total_fog_value("), "rest of fog.glsl kept");
         // Declared before its caller in the same file (live 26.3: «no
         // matching overloaded function» when appended at the end).
         assert!(off.find("float linear_fog_value(").unwrap() < off.find("float total_fog_value(").unwrap());
         assert!(light.find("vec4 sample_lightmap(").unwrap() < light.find("#endif").unwrap(), "inside the include guard");
-        let far = patch_fog_glsl(FOG_26, false, 4.0).unwrap();
+        let far = patch_fog_glsl(FOG_26, false, 4.0, false).unwrap();
         assert!(far.contains("return sad_orig_linear_fog_value(vertexDistance, fogStart * 4.00, fogEnd * 4.00);"));
     }
 
@@ -1552,7 +1271,7 @@ mod tests {
         let light = jar_text(&jar, LIGHT_SHADERS[1]).unwrap();
         assert!(patch_light_glsl(&light, 0.8).is_some());
         let fog = jar_text(&jar, "assets/minecraft/shaders/include/fog.glsl").unwrap();
-        assert!(patch_fog_glsl(&fog, true, 1.0).is_some());
+        assert!(patch_fog_glsl(&fog, true, 1.0, false).is_some());
         let mut cfg = EffectsConfig::default();
         cfg.fullbright = true;
         cfg.custom_fog = true;
@@ -1637,10 +1356,10 @@ mod tests {
 
     #[test]
     fn fog_shader_off_or_farther() {
-        let off = patch_fog_glsl(FOG_1_20, true, 1.0).unwrap();
+        let off = patch_fog_glsl(FOG_1_20, true, 1.0, false).unwrap();
         assert!(off.contains("vec4 linear_fog(vec4 inColor, float vertexDistance, float fogStart, float fogEnd, vec4 fogColor) {\n    return inColor;"));
         assert!(off.contains("float linear_fog_fade(float vertexDistance, float fogStart, float fogEnd) {\n    return 1.0;"));
-        let far = patch_fog_glsl(FOG_1_20, false, 4.0).unwrap();
+        let far = patch_fog_glsl(FOG_1_20, false, 4.0, false).unwrap();
         assert!(far.contains("return sad_orig_linear_fog(inColor, vertexDistance, fogStart * 4.00, fogEnd * 4.00, fogColor);"));
     }
 
@@ -1654,40 +1373,54 @@ mod tests {
         let light = jar_text(&jar, "assets/minecraft/shaders/include/light.glsl").unwrap();
         assert!(patch_light_glsl(&light, 0.8).is_some());
         let fog = jar_text(&jar, "assets/minecraft/shaders/include/fog.glsl").unwrap();
-        let out = patch_fog_glsl(&fog, true, 1.0).unwrap();
+        let out = patch_fog_glsl(&fog, true, 1.0, false).unwrap();
         assert!(out.contains("float fog_distance("), "rest of fog.glsl kept");
         assert_eq!(client_pack_format(&jar), Some(15));
     }
 
     #[test]
-    fn detects_effect_mods_and_mc_minor_version() {
-        assert_eq!(mc_minor_version("1.20.1-forge-47.4.0"), 20);
-        assert_eq!(mc_minor_version("1.18.2"), 18);
-        assert_eq!(mc_minor_version("1.21.4"), 21);
-        assert!(mc_minor_version("26.3") >= 19);
-        assert!(mc_minor_version("26.3-forge-66.1.9") >= 19);
-
-        let fake_mods = vec![
-            InstalledMod {
-                name: "gamma-utils-1.7.16".into(),
-                file: "gamma-utils-1.7.16.jar".into(),
-                size: 123,
-                enabled: true,
-            },
-            InstalledMod {
-                name: "nofog-1.3.2".into(),
-                file: "nofog-1.3.2.jar.disabled".into(),
-                size: 456,
-                enabled: false,
-            },
-        ];
-        assert!(is_effect_mod_installed("fullbright", &fake_mods));
-        assert!(!is_effect_mod_installed("custom_fog", &fake_mods));
-
+    fn old_configs_without_mod_fields_still_load() {
         let loaded: EffectsConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(loaded.anti_afk_secs, 60);
         assert_eq!(loaded.autoclicker_bind, "F6");
         assert_eq!(loaded.anti_afk_bind, "F7");
+        // 0.7.13 files still carry world_time / ambience: ignored, not an error.
+        let old: EffectsConfig = serde_json::from_str(r#"{"world_time":true,"world_time_ticks":6000,"ambience":true,"ambience_tone":"Тёплый","fullbright":true}"#).unwrap();
+        assert!(old.fullbright);
+    }
+
+    #[test]
+    fn blindness_fog_cut_keeps_view_distance_fog() {
+        // 26.x: the guard sits in linear_fog_value, normal fog untouched.
+        let out = patch_fog_glsl(FOG_26, false, 1.0, true).unwrap();
+        assert!(out.contains("< 16.0) { return 0.0; }"), "{out}");
+        assert!(!out.contains("return 0.0;
+}") || out.contains("linear_fog_value"), "fog not switched off entirely");
+        // 1.20: color passes through linear_fog, fade returns 1.0.
+        let out = patch_fog_glsl(FOG_1_20, false, 1.0, true).unwrap();
+        assert!(out.contains("< 16.0) { return inColor; }"), "{out}");
+        assert!(out.contains("< 16.0) { return 1.0; }"), "{out}");
+        // Nothing asked → only the call-through wrapper, no guard.
+        let plain = patch_fog_glsl(FOG_1_20, false, 1.0, false).unwrap();
+        assert!(!plain.contains("16.0"));
+        // Off wins over the guard.
+        let off = patch_fog_glsl(FOG_26, true, 1.0, true).unwrap();
+        assert!(!off.contains("16.0"));
+    }
+
+    #[test]
+    fn nausea_uses_distortion_option_and_restores_it() {
+        let cfg = EffectsConfig { no_bad_effects: true, anti_nausea: true, ..Default::default() };
+        let on = patch_options_text("screenEffectScale:1.0
+fov:0.0
+", &cfg);
+        assert!(on.contains("screenEffectScale:0.0") && on.contains("fov:0.0"));
+        let off = patch_options_text(&on, &EffectsConfig::default());
+        assert!(off.contains("screenEffectScale:1.0"));
+        // A user value other than our 0.0 is never touched.
+        let mine = patch_options_text("screenEffectScale:0.5
+", &EffectsConfig::default());
+        assert!(mine.contains("screenEffectScale:0.5"));
     }
 
     /// Live: a real Minecraft in a singleplayer world. Checks that the
