@@ -14,7 +14,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const SITE_URL: &str = "https://rkt5jy.bot-keep.xyz";
+// Обновление должно скачиваться и при недоступности сайта на Botkeep.
+const SETUP_URL: &str = "https://raw.githubusercontent.com/simsislam89-crypto/sad-launcher/main/site/download/SadLauncherSetup.exe";
 
 fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
@@ -87,7 +88,7 @@ fn package_version(manifest: &str) -> Option<String> {
 
 fn version_json(version: &str, size: u64) -> String {
     format!(
-        "{{\n  \"version\": \"{version}\",\n  \"size\": {size},\n  \"url\": \"{SITE_URL}/download/SadLauncherSetup.exe\"\n}}\n"
+        "{{\n  \"version\": \"{version}\",\n  \"size\": {size},\n  \"url\": \"{SETUP_URL}?v={version}\"\n}}\n"
     )
 }
 
@@ -181,6 +182,6 @@ mod tests {
         let json = version_json("0.7.3", 123);
         assert!(json.contains("\"version\": \"0.7.3\""));
         assert!(json.contains("\"size\": 123"));
-        assert!(json.contains("/download/SadLauncherSetup.exe"));
+        assert!(json.contains("https://raw.githubusercontent.com/simsislam89-crypto/sad-launcher/main/site/download/SadLauncherSetup.exe?v=0.7.3"));
     }
 }
