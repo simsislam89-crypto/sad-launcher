@@ -2,6 +2,7 @@
 //! key) search, installs per content kind, modpacks, and the user's build list.
 
 use crate::config::Config;
+use crate::curse;
 use crate::loader::{Loader, Spec};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,18 +11,6 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-
-/// CurseForge host: the official API needs a key; the public mirror
-/// (api.curse.tools) serves the same v1 schema without one.
-/// The mirror moved from `/v1/cf/…` to `/v1/…` (the old path now
-/// redirects to plain http) — talk to the new path directly over https.
-fn cf_base(cfg: &Config) -> &'static str {
-    if cfg.cf_api_key.trim().is_empty() {
-        "https://api.curse.tools/v1"
-    } else {
-        "https://api.curseforge.com/v1"
-    }
-}
 
 /// Text as the UI can draw it: the bundled fonts have Latin, Cyrillic and
 /// emoji but no CJK/Hangul — those runs would show as empty boxes, so they
@@ -295,6 +284,22 @@ fn modrinth_loaders(spec: &Spec) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
+    client: &reqwest::Client, cfg: &Config, query: &str, source: &str, spec: &Spec,
+    kind: &str, sort: &str, category: &str, offset: usize,
+) -> Result<Vec<ModHit>> {
+    Ok(search_page(client, cfg, query, source, spec, kind, sort, category, offset).await?.hits)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hits: Vec<ModHit>,
+    /// Only the primary spelling is paginated. Alternate spellings and
+    /// duplicates must not change the offset sent to either catalog.
+    pub primary_len: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_page(
     client: &reqwest::Client,
     cfg: &Config,
     query: &str,
@@ -304,12 +309,13 @@ pub async fn search(
     sort: &str,
     category: &str,
     offset: usize,
-) -> Result<Vec<ModHit>> {
+) -> Result<SearchPage> {
     let q = query.trim();
     // Later pages and empty queries are one plain request.
     if q.is_empty() || offset > 0 {
         let primary = crate::smart::query_plan(q).into_iter().next().unwrap_or_default();
-        return search_once(client, cfg, &primary, source, spec, kind, sort, category, offset).await;
+        let hits = search_once(client, cfg, &primary, source, spec, kind, sort, category, offset).await?;
+        return Ok(SearchPage { primary_len: hits.len(), hits });
     }
     // Smart first page: Latin forms + typo prefix in parallel, merged and
     // re-ranked so «проминсе» or «promince» still put Prominence on top.
@@ -318,41 +324,34 @@ pub async fn search(
         .iter()
         .map(|text| search_once(client, cfg, text, source, spec, kind, sort, category, 0));
     let answers = futures_util::future::join_all(requests).await;
-    let mut merged: Vec<ModHit> = Vec::new();
+    merge_search(answers, q, page_size(source))
+}
+
+fn merge_search(answers: Vec<Result<Vec<ModHit>>>, q: &str, page: usize) -> Result<SearchPage> {
+    // Only the primary query owns the cursor. A spelling suggestion cannot
+    // turn its 403 into a successful page (or its empty page into an error).
+    let mut answers = answers.into_iter();
+    let mut merged = answers.next().transpose()?.unwrap_or_default();
+    let primary_len = merged.len();
     let mut seen = std::collections::HashSet::new();
-    let mut first_err = None;
-    let mut primary_len = 0usize;
-    for (i, answer) in answers.into_iter().enumerate() {
-        match answer {
-            Ok(list) => {
-                if i == 0 {
-                    primary_len = list.len();
-                }
-                for hit in list {
-                    if seen.insert(hit.id.clone()) {
-                        merged.push(hit);
-                    }
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-    }
-    if merged.is_empty() {
-        if let Some(e) = first_err {
-            return Err(e);
-        }
+    merged.retain(|hit| seen.insert(hit.id.clone()));
+    let primary = seen.clone();
+    for list in answers.flatten() {
+        merged.extend(list.into_iter().filter(|hit| seen.insert(hit.id.clone())));
     }
     let mut ranked = crate::smart::rerank(merged, q, |h| (h.title.clone(), h.slug.clone()));
-    // A full first page keeps «load more» aligned with the primary request.
-    let page = page_size(source);
+    // The following page starts at primary_len. Only trim suggestions.
     if primary_len >= page && ranked.len() > page + page / 2 {
-        ranked.truncate(page + page / 2);
+        let mut extra = 0;
+        ranked.retain(|hit| {
+            if primary.contains(&hit.id) {
+                return true;
+            }
+            extra += 1;
+            extra <= page / 2
+        });
     }
-    Ok(ranked)
+    Ok(SearchPage { hits: ranked, primary_len })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -429,6 +428,8 @@ async fn curse_search(
         id: u64,
         name: String,
         #[serde(default)]
+        slug: String,
+        #[serde(default)]
         summary: String,
         #[serde(default)]
         download_count: f64,
@@ -474,17 +475,8 @@ async fn curse_search(
         mod_loader: Option<u32>,
     }
 
-    let url = cf_search_url(cf_base(cfg), query, spec, kind, sort, category, offset);
-    let resp: Resp = client
-        .get(url)
-        .header("x-api-key", cfg.cf_api_key.trim())
-        .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(25))
-        .send()
-        .await
-        .context("CurseForge не отвечает")?
-        .error_for_status()
-        .context("CurseForge не ответил — проверь соединение")?
+    let path = cf_search_url("", query, spec, kind, sort, category, offset);
+    let resp: Resp = curse::get(client, cfg, &path).await?
         .json()
         .await
         .context("CurseForge вернул не JSON")?;
@@ -514,7 +506,7 @@ async fn curse_search(
             ModHit {
                 source: "curseforge".into(),
                 id: m.id.to_string(),
-                slug: m.id.to_string(),
+                slug: if m.slug.is_empty() { m.id.to_string() } else { m.slug },
                 title: {
                     let t = displayable(&m.name);
                     if t.is_empty() { m.name.clone() } else { t }
@@ -703,28 +695,27 @@ pub async fn install<F: FnMut(ModEvent) + Send>(
     if safe.is_empty() {
         bail!("Не удалось определить имя файла");
     }
+    if kind == KIND_MAP && !safe.to_ascii_lowercase().ends_with(".zip") {
+        bail!("Нужна карта в формате ZIP");
+    }
     let dir = dest_dir(cfg, kind);
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(&safe);
 
     {
         let mut report = |done: u64, total: u64| on(ModEvent::Progress { done, total });
-        if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
-        }
         crate::minecraft::download_file_progress(client, &url, &dest, Some(cancel.as_ref()), &mut report)
             .await
             .context("Файл недоступен")?;
     }
 
     // Maps arrive zipped: unpack them straight into saves/.
-    if kind == KIND_MAP && safe.to_lowercase().ends_with(".zip") {
-        let target = dir.join(safe.trim_end_matches(".zip"));
-        if unzip(&dest, &target).is_ok() {
-            let _ = std::fs::remove_file(&dest);
-            on(ModEvent::Done(target.clone()));
-            return Ok(target);
-        }
+    if kind == KIND_MAP {
+        let target = dir.join(dest.file_stem().context("У карты нет имени")?);
+        unzip(&dest, &target).context("Не удалось распаковать карту")?;
+        let _ = std::fs::remove_file(&dest);
+        on(ModEvent::Done(target.clone()));
+        return Ok(target);
     }
     on(ModEvent::Done(dest.clone()));
     Ok(dest)
@@ -751,7 +742,7 @@ async fn curse_file(
         download_url: Option<String>,
     }
     // Newest file that fits this build; the project's main file otherwise.
-    let mut url = format!("{}/mods/{}/files?pageSize=1", cf_base(cfg), hit.id);
+    let mut url = format!("/mods/{}/files?pageSize=1", hit.id);
     if kind != KIND_MODPACK && !spec.mc.is_empty() {
         url.push_str(&format!("&gameVersion={}", enc(&spec.mc)));
     }
@@ -760,15 +751,8 @@ async fn curse_file(
             url.push_str(&format!("&modLoaderType={t}"));
         }
     }
-    let fitting = match client
-        .get(url)
-        .header("x-api-key", cfg.cf_api_key.trim())
-        .send()
-        .await
-    {
-        Ok(r) => r.json::<Resp>().await.ok().and_then(|r| r.data.into_iter().next()),
-        Err(_) => None,
-    };
+    let fitting = curse::get(client, cfg, &url).await?.json::<Resp>().await
+        .context("Не удалось прочитать список файлов CurseForge")?.data.into_iter().next();
     let file = match fitting {
         Some(f) => f,
         None if kind == KIND_MODPACK || kind == KIND_MAP => match hit.file_id {
@@ -781,13 +765,17 @@ async fn curse_file(
         },
         None => bail!("У «{}» нет файла для {}", hit.title, spec.title()),
     };
-    let name = if file.file_name.is_empty() {
-        format!("{}-{}.jar", hit.slug, file.id)
-    } else {
-        file.file_name
-    };
+    let name = cf_filename(file.file_name, &hit.slug, file.id, kind);
     let url = cf_file_url(&hit.id, file.id, file.download_url);
     Ok((url, name))
+}
+
+fn cf_filename(name: String, slug: &str, id: u64, kind: &str) -> String {
+    if !name.trim().is_empty() {
+        return name;
+    }
+    let ext = if kind == KIND_MOD { "jar" } else { "zip" };
+    format!("{slug}-{id}.{ext}")
 }
 
 async fn modrinth_file(
@@ -1002,6 +990,26 @@ pub fn safe_rel(path: &str) -> Option<String> {
     Some(norm)
 }
 
+/// Owned by the install in this instance. A crash or cancellation must leave
+/// the same launch guard as a failed download, even after a restart.
+pub const PACK_PENDING: &str = ".sad-installing";
+
+pub fn mark_pack_pending(root: &Path) -> Result<()> {
+    std::fs::write(root.join(PACK_PENDING), b"1")
+        .context("Не удалось отметить начало установки модпака")
+}
+
+fn finish_pack(root: &Path, cancel: &AtomicBool, failed: &[String]) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Отменено");
+    }
+    if failed.is_empty() {
+        std::fs::remove_file(root.join(PACK_PENDING))
+            .context("Не удалось завершить установку модпака")?;
+    }
+    Ok(())
+}
+
 /// A modpack is its own build: own folder, own Minecraft + loader.
 /// The client for it starts downloading the moment the manifest is read.
 async fn install_modpack<F: FnMut(ModEvent) + Send>(
@@ -1044,6 +1052,9 @@ async fn install_modpack<F: FnMut(ModEvent) + Send>(
             })
             .await??
         };
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Отменено");
+        }
         let source = format!("{}:{}", hit.source, hit.id);
         let mut stamp = pack.stamp();
         stamp.recommended_ram_mb = plan.recommended_ram_mb;
@@ -1096,6 +1107,7 @@ async fn install_modpack<F: FnMut(ModEvent) + Send>(
                 Err(e) => failed.push(format!("FTB-моды ({e:#})")),
             }
         }
+        finish_pack(&root, cancel, &failed)?;
         if !failed.is_empty() {
             let shown: Vec<&str> = failed.iter().take(3).map(|s| s.as_str()).collect();
             on(ModEvent::Warn(format!(
@@ -1216,18 +1228,10 @@ pub async fn latest_pack_file(client: &reqwest::Client, cfg: &Config, hit: &ModH
         struct Resp {
             data: Vec<CfPackCandidate>,
         }
-        let url = format!("{}/mods/{}/files?pageSize=15", cf_base(cfg), hit.id);
-        let newest = client
-            .get(url)
-            .header("x-api-key", cfg.cf_api_key.trim())
-            .send()
-            .await
-            .context("CurseForge не отвечает")?
-            .error_for_status()?
-            .json::<Resp>()
-            .await
-            .ok()
-            .and_then(|r| select_cf_pack_file(r.data));
+        let url = format!("/mods/{}/files?pageSize=15", hit.id);
+        let files = curse::get(client, cfg, &url).await?.json::<Resp>().await
+            .context("Не удалось прочитать версии модпака CurseForge")?;
+        let newest = select_cf_pack_file(files.data);
         let Some(f) = newest else {
             // The search result still knows the main file.
             let (url, filename) = curse_file(client, cfg, hit, &Spec::new("", Loader::Vanilla, ""), KIND_MODPACK).await?;
@@ -1498,8 +1502,13 @@ fn existing_pack_file_ok(path: &Path, expected_size: u64, expected_sha1: &str) -
         return false;
     }
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    if (lower.ends_with(".jar") || lower.ends_with(".zip")) && !crate::minecraft::is_valid_zip_file(path) {
-        return false;
+    if lower.ends_with(".jar") || lower.ends_with(".zip") {
+        if expected_sha1.is_empty() {
+            return crate::minecraft::is_valid_zip_archive(path);
+        }
+        if !crate::minecraft::is_valid_zip_file(path) {
+            return false;
+        }
     }
     if !expected_sha1.is_empty() && file_sha1(path).as_deref() != Some(expected_sha1) {
         return false;
@@ -1530,7 +1539,6 @@ async fn fetch_pack_file(
                 live.fetch_add(*size, Ordering::Relaxed);
                 return (name, true);
             }
-            let _ = std::fs::remove_file(&dest);
             for url in urls {
                 // Bytes count as they arrive; a retry starts from zero, so
                 // the counter follows `done` down as well as up.
@@ -1543,23 +1551,31 @@ async fn fetch_pack_file(
                     }
                     counted = done;
                 };
-                let res = crate::minecraft::download_file_progress(
+                let res = crate::minecraft::download_checked(
                     client,
                     url,
                     &dest,
                     Some(cancel.as_ref()),
                     &mut report,
+                    |tmp| {
+                        if !existing_pack_file_ok(tmp, *size, sha1) {
+                            bail!("Размер или контрольная сумма файла модпака не совпадает");
+                        }
+                        Ok(())
+                    },
                 )
                 .await;
-                if res.is_ok() && existing_pack_file_ok(&dest, *size, sha1) {
+                if res.is_ok() {
                     // Exactly the file's size, whatever the server reported.
                     let real = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(*size);
                     live.fetch_add(real.saturating_sub(counted), Ordering::Relaxed);
                     live.fetch_sub(counted.saturating_sub(real), Ordering::Relaxed);
                     return (name, true);
                 }
-                let _ = std::fs::remove_file(&dest);
                 live.fetch_sub(counted, Ordering::Relaxed);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
             }
             (name, false)
         }
@@ -1576,8 +1592,6 @@ async fn fetch_pack_file(
                     live.fetch_add(meta.size, Ordering::Relaxed);
                     return (meta.name.clone(), true);
                 }
-                let _ = std::fs::remove_file(&dest);
-
                 let mut urls: Vec<String> = Vec::new();
                 if let Some(direct) = meta.url.as_deref().filter(|u| !u.is_empty() && !u.contains(' ') && !u.contains("%20")) {
                     urls.push(direct.to_string());
@@ -1612,7 +1626,6 @@ async fn fetch_pack_file(
                                 if let Some(parent) = final_dest.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                let _ = std::fs::remove_file(&final_dest);
                                 if std::fs::rename(&tmp, &final_dest).is_ok() {
                                     live.fetch_add(meta.size, Ordering::Relaxed);
                                     return (meta.name.clone(), true);
@@ -1684,7 +1697,7 @@ async fn stream_valid_archive(
     }
     out.flush()?;
     drop(out);
-    if !crate::minecraft::is_valid_zip_file(tmp) || (expected_size > 0 && got != expected_size) {
+    if (expected_size > 0 && got != expected_size) || !crate::minecraft::is_valid_zip_archive(tmp) {
         let _ = std::fs::remove_file(tmp);
         bail!("Файл повреждён или скачался не полностью");
     }
@@ -1748,7 +1761,7 @@ async fn curse_public_file(
         }
         out.flush()?;
     }
-    if !crate::minecraft::is_valid_zip_file(&tmp) {
+    if !crate::minecraft::is_valid_zip_archive(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         bail!("Скачан повреждённый файл");
     }
@@ -1759,7 +1772,6 @@ async fn curse_public_file(
         return Ok(name);
     }
     std::fs::create_dir_all(root.join(sub))?;
-    let _ = std::fs::remove_file(&dest);
     std::fs::rename(&tmp, &dest)?;
     Ok(name)
 }
@@ -1803,21 +1815,16 @@ impl LocalFiles {
         }
         let Some(candidates) = self.by_name.get(&name.to_lowercase()) else { return false };
         for src in candidates {
-            if std::fs::metadata(src).map(|m| m.len()).ok() != Some(size) {
-                continue;
-            }
-            let low = src.to_string_lossy().to_ascii_lowercase();
-            if (low.ends_with(".jar") || low.ends_with(".zip")) && !crate::minecraft::is_valid_zip_file(src) {
-                continue;
-            }
-            if !sha1.is_empty() && file_sha1(src).as_deref() != Some(sha1) {
+            if src == dest || !existing_pack_file_ok(src, size, sha1) {
                 continue;
             }
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::remove_file(dest);
-            if std::fs::hard_link(src, dest).is_ok() || std::fs::copy(src, dest).is_ok() {
+            let tmp = crate::net::StagingFile::new(dest);
+            if (std::fs::hard_link(src, &tmp.0).is_ok() || std::fs::copy(src, &tmp.0).is_ok())
+                && tmp.publish(dest).is_ok()
+            {
                 return true;
             }
         }
@@ -1885,14 +1892,7 @@ async fn curse_file_meta(
         .collect();
     let mut raw: Vec<F> = Vec::new();
     for chunk in ids.chunks(200) {
-        let resp = client
-            .post(format!("{}/mods/files", cf_base(cfg)))
-            .header("x-api-key", cfg.cf_api_key.trim())
-            .json(&serde_json::json!({ "fileIds": chunk }))
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await;
-        let Ok(resp) = resp.and_then(|r| r.error_for_status()) else { break };
+        let Ok(resp) = curse::post(client, cfg, "/mods/files", serde_json::json!({ "fileIds": chunk })).await else { break };
         let Ok(body) = resp.json::<FilesResp>().await else { break };
         raw.extend(body.data);
     }
@@ -1901,14 +1901,7 @@ async fn curse_file_meta(
     mod_ids.dedup();
     let mut classes: HashMap<u64, u64> = HashMap::new();
     for chunk in mod_ids.chunks(200) {
-        let resp = client
-            .post(format!("{}/mods", cf_base(cfg)))
-            .header("x-api-key", cfg.cf_api_key.trim())
-            .json(&serde_json::json!({ "modIds": chunk }))
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await;
-        let Ok(resp) = resp.and_then(|r| r.error_for_status()) else { break };
+        let Ok(resp) = curse::post(client, cfg, "/mods", serde_json::json!({ "modIds": chunk })).await else { break };
         let Ok(body) = resp.json::<ModsResp>().await else { break };
         for m in body.data {
             if let Some(cid) = m.class_id {
@@ -1950,14 +1943,7 @@ pub async fn curse_file_sizes(client: &reqwest::Client, cfg: &Config, ids: &[u64
     }
     let mut sum = 0u64;
     for chunk in ids.chunks(500) {
-        let resp: Resp = client
-            .post(format!("{}/mods/files", cf_base(cfg)))
-            .header("x-api-key", cfg.cf_api_key.trim())
-            .json(&serde_json::json!({ "fileIds": chunk }))
-            .timeout(std::time::Duration::from_secs(20))
-            .send()
-            .await?
-            .error_for_status()?
+        let resp: Resp = curse::post(client, cfg, "/mods/files", serde_json::json!({ "fileIds": chunk })).await?
             .json()
             .await?;
         sum += resp.data.iter().map(|f| f.file_length).sum::<u64>();
@@ -2033,13 +2019,7 @@ pub async fn curse_by_fingerprint(client: &reqwest::Client, cfg: &Config, fps: &
     if fps.is_empty() {
         return out;
     }
-    let resp = client
-        .post(format!("{}/fingerprints/432", cf_base(cfg)))
-        .header("x-api-key", cfg.cf_api_key.trim())
-        .json(&serde_json::json!({ "fingerprints": fps }))
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await;
+    let resp = curse::post(client, cfg, "/fingerprints/432", serde_json::json!({ "fingerprints": fps })).await;
     if let Ok(r) = resp {
         if let Ok(body) = r.json::<Resp>().await {
             for m in body.data.exact_matches {
@@ -2083,17 +2063,11 @@ pub async fn curse_latest_file(client: &reqwest::Client, cfg: &Config, project: 
         mod_id: u64,
         relation_type: u32,
     }
-    let mut url = format!("{}/mods/{project}/files?pageSize=1&gameVersion={}", cf_base(cfg), enc(&spec.mc));
+    let mut url = format!("/mods/{project}/files?pageSize=1&gameVersion={}", enc(&spec.mc));
     if let Some(t) = cf_loader_type(spec.loader) {
         url.push_str(&format!("&modLoaderType={t}"));
     }
-    let resp: Resp = client
-        .get(url)
-        .header("x-api-key", cfg.cf_api_key.trim())
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await?
-        .error_for_status()?
+    let resp: Resp = curse::get(client, cfg, &url).await?
         .json()
         .await?;
     Ok(resp.data.into_iter().next().map(|f| CurseFile {
@@ -2330,21 +2304,10 @@ async fn curse_detail(client: &reqwest::Client, cfg: &Config, hit: &ModHit) -> R
     struct DescResp {
         data: String,
     }
-    let key = cfg.cf_api_key.trim().to_string();
-    let base = cf_base(cfg);
-    let mod_req = client
-        .get(format!("{base}/mods/{}", hit.id))
-        .header("x-api-key", key.clone())
-        .send();
-    let desc_req = client
-        .get(format!("{base}/mods/{}/description", hit.id))
-        .header("x-api-key", key)
-        .send();
-    let (m, desc) = tokio::join!(mod_req, desc_req);
-    let m = m
-        .context("CurseForge не отвечает")?
-        .error_for_status()
-        .context("CurseForge не ответил — попробуй ещё раз")?
+    let path = format!("/mods/{}", hit.id);
+    let description = format!("{path}/description");
+    let (m, desc) = tokio::join!(curse::get(client, cfg, &path), curse::get(client, cfg, &description));
+    let m = m?
         .json::<Resp>()
         .await
         .context("Проект не читается")?
@@ -2632,6 +2595,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smart_suggestions_do_not_mask_primary_failures_or_drop_primary_hits() {
+        let list = |title: &str| (0..40).map(|i| ModHit {
+            id: format!("{title}-{i}"), title: title.into(), ..Default::default()
+        }).collect::<Vec<_>>();
+        let denied = || Err(anyhow::anyhow!("403"));
+        assert!(merge_search(vec![denied(), Ok(list("JEI"))], "JEI", 40).is_err());
+        let empty = merge_search(vec![Ok(vec![]), denied()], "JEI", 40).unwrap();
+        assert!(empty.hits.is_empty());
+        let page = merge_search(vec![Ok(list("main")), Ok(list("JEI"))], "JEI", 40).unwrap();
+        assert_eq!((page.primary_len, page.hits.len()), (40, 60));
+        assert_eq!(page.hits.iter().filter(|h| h.title == "main").count(), 40);
+    }
+
+    #[test]
+    fn missing_curseforge_filename_uses_content_type() {
+        assert_eq!(cf_filename(" ".into(), "мир", 10, KIND_MAP), "мир-10.zip");
+        assert_eq!(cf_filename(String::new(), "jei", 1, KIND_MOD), "jei-1.jar");
+        assert_eq!(cf_filename("A.ZIP".into(), "map", 1, KIND_MAP), "A.ZIP");
+    }
+
+    #[test]
+    fn truncated_pack_archive_is_not_reused_or_linked() {
+        let dir = std::env::temp_dir().join(format!("sad-bad-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("bad.jar");
+        let dest = dir.join("new.jar");
+        let mut bytes = [0; 128];
+        bytes[..4].copy_from_slice(b"PK\x03\x04");
+        std::fs::write(&src, bytes).unwrap();
+        assert!(!existing_pack_file_ok(&src, 128, ""));
+        let local = LocalFiles { by_name: HashMap::from([("bad.jar".into(), vec![src])]) };
+        assert!(!local.link("bad.jar", 128, "", &dest));
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_pack_stays_pending_until_all_files_succeed() {
+        let root = std::env::temp_dir().join(format!("sad-пак 0716-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        mark_pack_pending(&root).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(finish_pack(&root, &cancelled, &[]).is_err());
+        assert!(root.join(PACK_PENDING).exists());
+        cancelled.store(false, Ordering::Relaxed);
+        finish_pack(&root, &cancelled, &["mod.jar".into()]).unwrap();
+        assert!(root.join(PACK_PENDING).exists());
+        mark_pack_pending(&root).unwrap();
+        finish_pack(&root, &cancelled, &[]).unwrap();
+        assert!(!root.join(PACK_PENDING).exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn youtube_ids_from_markdown_and_html() {
         let md = "Trailer: https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10 and                   <iframe src=\"https://www.youtube-nocookie.com/embed/abcdefghijk\"></iframe>                   again https://youtu.be/dQw4w9WgXcQ, short https://youtube.com/shorts/ZYXWVUTSRQP                   broken https://youtu.be/short";
         assert_eq!(youtube_ids(md), vec!["dQw4w9WgXcQ", "abcdefghijk", "ZYXWVUTSRQP"]);
@@ -2651,6 +2668,86 @@ mod tests {
         assert_eq!(ago("2026-11-17T23:14:40Z", t + 600), "только что");
         assert_eq!(ago("2026-11-17T23:14:40Z", t + 90 * 86_400), "3 мес. назад");
         assert_eq!(ago("", t), "");
+    }
+
+    #[test]
+    #[ignore = "пустая MADRID_DEV_DATA, живая отмена, докачка и повторная установка"]
+    fn live_cf_reinstall() {
+        assert_eq!(std::env::var("MADRID_SECOND_INSTANCE").as_deref(), Ok("1"));
+        let dir = PathBuf::from(std::env::var_os("MADRID_DEV_DATA").unwrap());
+        assert!(dir.is_absolute() && crate::config::data_dir().starts_with(&dir));
+        assert!(!crate::config::data_dir().exists(), "Нужна новая тестовая папка");
+        crate::net::rt().block_on(async {
+            let client = crate::net::client();
+            let cfg = Config::default();
+            let hit = ModHit {
+                source: "curseforge".into(), id: "1582600".into(),
+                slug: "dontcry-official".into(), title: "Dontcry (Official)".into(),
+                kind: KIND_MODPACK.into(), ..Default::default()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut id = String::new();
+            let result = install_modpack(&client, &cfg, &hit, &cancel, &mut |event| {
+                if let ModEvent::PackMeta { profile_id, .. } = event {
+                    id = profile_id;
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }).await;
+            assert!(result.is_err() && !id.is_empty());
+            let root = cfg.instance_dir_for(&id);
+            assert!(root.join(PACK_PENDING).is_file());
+            let world = root.join("saves/Мой мир/level.dat");
+            std::fs::create_dir_all(world.parent().unwrap()).unwrap();
+            std::fs::write(&world, b"saved").unwrap();
+            cancel.store(false, Ordering::Relaxed);
+            for pass in 1..=2 {
+                let mut warnings = Vec::new();
+                let dest = install_modpack(&client, &cfg, &hit, &cancel, &mut |event| {
+                    if let ModEvent::Warn(w) = event {
+                        warnings.push(w);
+                    }
+                }).await.unwrap();
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(root, dest);
+                assert!(!root.join(PACK_PENDING).exists());
+                assert_eq!(std::fs::read(&world).unwrap(), b"saved");
+                let files = std::fs::read_dir(root.join("mods")).unwrap().count();
+                println!("Попытка {pass}, файлов в mods: {files}");
+                assert!(files >= 70);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "живой каталог CurseForge, без пользовательского конфига"]
+    fn live_cf_catalog() {
+        crate::net::rt().block_on(async {
+            let client = crate::net::client();
+            let cfg = Config::default();
+            let spec = Spec::new("1.20.1", Loader::Forge, "");
+            let mut first = std::collections::HashSet::new();
+            for (kind, query, offset) in [
+                (KIND_MOD, "", 0), (KIND_MOD, "", CF_PAGE), (KIND_MOD, "JEI", 0),
+                (KIND_MAP, "", 0), (KIND_RESOURCEPACK, "", 0), (KIND_SHADER, "", 0),
+                (KIND_MODPACK, "RLCraft", 0),
+            ] {
+                let t = std::time::Instant::now();
+                let hits = search(&client, &cfg, query, "curseforge", &spec, kind, "downloads", "", offset)
+                    .await.unwrap_or_else(|e| panic!("{kind} {query} {offset} — {e:#}"));
+                println!("CF {kind} {query} +{offset} → {} за {:?}", hits.len(), t.elapsed());
+                assert!(!hits.is_empty() && hits.iter().all(|h| h.source == "curseforge" && h.kind == kind));
+                if kind == KIND_MOD && query.is_empty() {
+                    if offset == 0 {
+                        first.extend(hits.iter().map(|h| h.id.clone()));
+                    } else {
+                        assert!(hits.iter().any(|h| !first.contains(&h.id)));
+                    }
+                }
+                if !query.is_empty() {
+                    assert!(hits.iter().any(|h| h.title.to_lowercase().contains(&query.to_lowercase())));
+                }
+            }
+        });
     }
 
     /// Newest pack versions and card data straight from both sources.

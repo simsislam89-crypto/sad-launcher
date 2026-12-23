@@ -3,6 +3,7 @@
 mod app;
 mod automation;
 mod categories;
+mod curse;
 mod deps;
 mod effects;
 mod ftb;
@@ -90,13 +91,19 @@ fn main() {
     // Folders left in the trash by a delete cut short.
     remove::sweep_leftovers();
 
+    let screenshot = dev_copy && std::env::var_os("MADRID_DEV_SHOT").is_some();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
+            .with_active(!screenshot)
             .with_inner_size({
                 // MADRID_DEV_ZOOM (website screenshots): same layout, more pixels.
                 let z = std::env::var("MADRID_DEV_ZOOM").ok().and_then(|z| z.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.5, 3.0);
-                [1240.0 * z, 760.0 * z]
+                if screenshot && std::env::var_os("MADRID_DEV_NARROW").is_some() {
+                    [960.0, 640.0]
+                } else {
+                    [1240.0 * z, 760.0 * z]
+                }
             })
             .with_min_inner_size([960.0, 620.0])
             .with_transparent(true)

@@ -170,19 +170,26 @@ pub fn extract(archive: &Path, mut jobs: Vec<Job>, cancel: Option<&AtomicBool>, 
 
 fn write_entry(zip: &mut zip::ZipArchive<BufReader<File>>, job: &Job, buf: &mut [u8]) -> Result<()> {
     let mut entry = zip.by_index(job.index)?;
-    let file = File::create(&job.target).with_context(|| format!("Не записать {}", job.target.display()))?;
-    if job.size > 0 {
-        let _ = file.set_len(job.size);
-    }
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
+    // An override can replace a mod hard-linked from another profile.
+    // Never truncate the shared file, even if extraction fails halfway.
+    let tmp = crate::net::StagingFile::new(&job.target);
+    let file = File::create_new(&tmp.0).with_context(|| format!("Не записать {}", job.target.display()))?;
+    let mut out = BufWriter::with_capacity(job.size.clamp(4096, 256 * 1024) as usize, file);
+    let mut written = 0u64;
     loop {
         let n = entry.read(buf)?;
         if n == 0 {
             break;
         }
         out.write_all(&buf[..n])?;
+        written += n as u64;
     }
     out.flush()?;
+    drop(out);
+    if written != job.size {
+        bail!("Неполный файл в архиве: {}", job.target.display());
+    }
+    tmp.publish(&job.target).with_context(|| format!("Не заменить {}", job.target.display()))?;
     Ok(())
 }
 
@@ -214,6 +221,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn replacing_an_override_does_not_change_a_linked_profile() {
+        let dir = tmp("hardlink");
+        let archive = dir.join("pack.zip");
+        make_zip(&archive, &[("file.jar", b"new")]);
+        let source = dir.join("source.jar");
+        std::fs::write(&source, b"old").unwrap();
+        std::fs::hard_link(&source, dir.join("file.jar")).unwrap();
+        unzip(&archive, &dir).unwrap();
+        assert_eq!(std::fs::read(source).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("file.jar")).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

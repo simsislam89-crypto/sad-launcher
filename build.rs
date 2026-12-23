@@ -1,5 +1,5 @@
 //! Embeds the launcher icon into the exe so shortcuts pick it up.
-//! windres (GNU) chokes on spaces in paths, so the .rc is built in %TEMP%.
+//! Use relative names for windres (GNU) so spaces in OUT_DIR are harmless.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,13 +10,9 @@ fn main() {
         return;
     }
 
-    let Some(tmp) = std::env::var_os("TEMP").map(PathBuf::from) else {
+    let Some(work) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         return;
     };
-    let work = tmp.join("madrid-launcher-icon");
-    if std::fs::create_dir_all(&work).is_err() {
-        return;
-    }
     if std::fs::copy("assets/icon.ico", work.join("icon.ico")).is_err() {
         return;
     }
@@ -24,20 +20,13 @@ fn main() {
         return;
     }
 
-    let out = work.join("icon.o");
     let ok = Command::new("windres")
-        .args([
-            "-O",
-            "coff",
-            "-o",
-            out.to_string_lossy().as_ref(),
-            "icon.rc",
-        ])
+        .args(["-O", "coff", "-o", "icon.o", "icon.rc"])
         .current_dir(&work)
         .output();
     match ok {
         Ok(o) if o.status.success() => {
-            println!("cargo:rustc-link-arg={}", out.display());
+            println!("cargo:rustc-link-arg={}", work.join("icon.o").display());
         }
         _ => {
             // Icon is cosmetic; the build must not fail without windres.

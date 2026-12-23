@@ -226,6 +226,32 @@ const HUGE_FILE: u64 = 48 * 1024 * 1024;
 /// them opened up to seven more connections (hundreds of TLS handshakes).
 static SEGMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 
+// Each concurrent transfer owns its staging file. Dropping a Tokio task
+// (e.g. cancelling a pack) must clean up even without an error return.
+pub(crate) struct StagingFile(pub PathBuf);
+
+impl StagingFile {
+    pub fn new(dest: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(dest.with_file_name(format!(".sad-{}-{id}.part", std::process::id())))
+    }
+
+    pub fn publish(mut self, dest: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, dest)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Downloads `url` into `dest` as fast as the link allows.
 ///
 /// One request asks for the first 2 MB as a range. If the server answers
@@ -233,6 +259,7 @@ static SEGMENTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 /// parallel ranges written straight to their offsets. Servers without range
 /// support simply stream the whole body. Interrupted segments resume where
 /// they stopped. `progress(done, total)` is called a few times a second.
+#[cfg(test)]
 pub async fn fetch_to(
     client: &reqwest::Client,
     url: &str,
@@ -240,19 +267,30 @@ pub async fn fetch_to(
     cancel: Option<&AtomicBool>,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<()> {
+    fetch_checked(client, url, dest, cancel, progress, |_| Ok(())).await
+}
+
+pub async fn fetch_checked(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    check: impl FnOnce(&Path) -> Result<()> + Send,
+) -> Result<()> {
+    if cancelled(cancel) {
+        bail!("Отменено");
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = part_path(dest);
-    let result = fetch_inner(client, url, &tmp, cancel, progress).await;
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let tmp = StagingFile::new(dest);
+    fetch_inner(client, url, &tmp.0, cancel, progress).await?;
+    check(&tmp.0)?;
+    if cancelled(cancel) {
+        bail!("Отменено");
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&tmp, dest)?;
+    tmp.publish(dest)?;
     Ok(())
 }
 
@@ -260,17 +298,36 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
-/// CurseForge's CDN (forgecdn) answers every Range request with 404 —
-/// files there are fetched in one stream.
+/// ForgeCDN has inconsistent range support. Minecraft resources already
+/// run 128 files concurrently, splitting those again can stall large tracks.
 pub fn ranges_supported(url: &str) -> bool {
-    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
-    !(host.ends_with("forgecdn.net") || host.ends_with("curseforge.com"))
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    let host = url.host_str().unwrap_or("").trim_end_matches('.');
+    !matches!(host, "forgecdn.net" | "curseforge.com" | "resources.download.minecraft.net")
+        && !host.ends_with(".forgecdn.net") && !host.ends_with(".curseforge.com")
 }
 
-/// Total size from `Content-Range: bytes 0-2097151/73400320`.
-fn range_total(resp: &reqwest::Response) -> Option<u64> {
+/// A cache may repeat the first range for later requests. Only use a 206
+/// whose byte offsets, total length and (if present) body length agree.
+fn range_total(resp: &reqwest::Response, start: u64, end: u64) -> Option<u64> {
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
     let value = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
-    value.rsplit('/').next()?.trim().parse().ok()
+    let (unit, range) = value.trim().split_once(' ')?;
+    let (span, total) = range.split_once('/')?;
+    let total = total.parse::<u64>().ok()?;
+    let (first, last) = span.split_once('-')?;
+    let last = last.parse::<u64>().ok()?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || start >= total
+        || first.parse::<u64>().ok()? != start
+        || last != end.min(total - 1)
+        || resp.content_length().is_some_and(|len| len != last - start + 1)
+    {
+        return None;
+    }
+    Some(total)
 }
 
 async fn fetch_inner(
@@ -300,14 +357,7 @@ async fn fetch_inner_with(
     cancel: Option<&AtomicBool>,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<()> {
-    let plain = || async {
-        client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("Запрос не прошёл: {url}"))
-    };
-    let resp = if ranges_supported(url) {
+    if ranges_supported(url) {
         let ranged = client
             .get(url)
             .header(reqwest::header::RANGE, format!("bytes=0-{}", HEAD_CHUNK - 1))
@@ -316,24 +366,51 @@ async fn fetch_inner_with(
             .send()
             .await
             .with_context(|| format!("Запрос не прошёл: {url}"))?;
-        if ranged.status().is_success() {
-            ranged
-        } else {
-            // Empty file, or a CDN that answers ranges with 404/416/501:
-            // the plain request decides whether the file really exists.
-            plain().await?
+        if ranged.status().is_success()
+            && save_response(ranged, seg_client, url, tmp, cancel, progress).await?
+        {
+            return Ok(());
         }
-    } else {
-        plain().await?
-    };
-    let resp = resp.error_for_status()?;
+    }
+
+    // A range was rejected, malformed or ignored mid-download. Drop all
+    // segment writers and try exactly once with an ordinary full request.
+    if cancelled(cancel) {
+        bail!("Отменено");
+    }
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("Запрос не прошёл: {url}"))?
+        .error_for_status()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        bail!("Сервер не вернул файл целиком (HTTP {})", resp.status());
+    }
+    save_response(resp, seg_client, url, tmp, cancel, progress).await?;
+    Ok(())
+}
+
+/// False means byte ranges cannot be trusted and a full GET is needed.
+async fn save_response(
+    resp: reqwest::Response,
+    seg_client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<bool> {
     let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     let total = if partial {
-        range_total(&resp).unwrap_or(0)
-    } else {
+        let Some(total) = range_total(&resp, 0, HEAD_CHUNK - 1) else {
+            return Ok(false);
+        };
+        total
+    } else if resp.status() == reqwest::StatusCode::OK {
         resp.content_length().unwrap_or(0)
+    } else {
+        return Ok(false);
     };
-
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -346,7 +423,8 @@ async fn fetch_inner_with(
     let mut head_written = 0u64;
 
     // Body of the first response: the head range, or the whole file.
-    let head = write_stream(resp, &file, 0, None, &done, cancel, &mut head_written);
+    let limit = partial.then_some(total.min(HEAD_CHUNK));
+    let head = write_stream(resp, &file, 0, limit, &done, cancel, &mut head_written);
 
     if !(partial && total > HEAD_CHUNK) {
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
@@ -361,7 +439,7 @@ async fn fetch_inner_with(
         if total > 0 && done.load(Ordering::Relaxed) < total {
             bail!("Файл пришёл не целиком: {url}");
         }
-        return Ok(());
+        return Ok(true);
     }
 
     // Split the rest into parallel ranges.
@@ -371,20 +449,20 @@ async fn fetch_inner_with(
     let parts = (rest / MIN_SEGMENT).clamp(1, max - 1);
     let size = rest.div_ceil(parts);
     let mut tasks = futures_util::stream::FuturesUnordered::new();
-    tasks.push(futures_util::future::Either::Left(head));
+    tasks.push(futures_util::future::Either::Left(async { head.await.map(|_| true) }));
     let mut start = HEAD_CHUNK;
     while start < total {
-        let end = (start + size).min(total) - 1;
+        let end = start.saturating_add(size).min(total);
         tasks.push(futures_util::future::Either::Right(fetch_segment(
-            client, url, &file, start, end, &done, cancel,
+            client, url, &file, start..end, total, &done, cancel,
         )));
-        start = end + 1;
+        start = end;
     }
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             next = tasks.next() => match next {
-                Some(res) => { res?; }
+                Some(res) => if !res? { return Ok(false); },
                 None => break,
             },
             _ = ticker.tick() => progress(done.load(Ordering::Relaxed), total),
@@ -394,24 +472,28 @@ async fn fetch_inner_with(
     if done.load(Ordering::Relaxed) < total {
         bail!("Файл пришёл не целиком: {url}");
     }
-    Ok(())
+    Ok(true)
 }
 
-/// One byte range `[start, end]`, resumed after a dropped link.
+/// One byte range, resumed after a dropped link.
 async fn fetch_segment(
     client: &reqwest::Client,
     url: &str,
     file: &std::fs::File,
-    start: u64,
-    end: u64,
+    range: std::ops::Range<u64>,
+    total: u64,
     done: &AtomicU64,
     cancel: Option<&AtomicBool>,
-) -> Result<u64> {
+) -> Result<bool> {
     let _slot = SEGMENTS.acquire().await?;
+    let (start, end) = (range.start, range.end - 1);
     let want = end - start + 1;
     let mut got = 0u64;
     let mut attempt = 0u32;
     while got < want {
+        if cancelled(cancel) {
+            bail!("Отменено");
+        }
         attempt += 1;
         let from = start + got;
         let mut written = 0u64;
@@ -421,12 +503,12 @@ async fn fetch_segment(
                 .header(reqwest::header::RANGE, format!("bytes={from}-{end}"))
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send()
-                .await?
-                .error_for_status()?;
-            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                bail!("Сервер перестал отдавать части файла");
+                .await?;
+            if range_total(&resp, from, end) != Some(total) {
+                return Ok(false);
             }
-            write_stream(resp, file, from, Some(end - from + 1), done, cancel, &mut written).await
+            write_stream(resp, file, from, Some(end - from + 1), done, cancel, &mut written).await?;
+            Ok(true)
         }
         .await;
         // Whatever arrived before a drop stays on disk; resume after it.
@@ -436,11 +518,15 @@ async fn fetch_segment(
                 return Err(e);
             }
             tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+        } else if matches!(res, Ok(false)) {
+            return Ok(false);
         } else if written == 0 {
             bail!("Часть файла пустая: {url}");
+        } else if got < want && attempt >= 5 {
+            bail!("Часть файла пришла не целиком: {url}");
         }
     }
-    Ok(got)
+    Ok(true)
 }
 
 /// Streams a body into `file` at `offset`. Returns bytes written.
@@ -453,9 +539,10 @@ async fn write_stream(
     cancel: Option<&AtomicBool>,
     written: &mut u64,
 ) -> Result<u64> {
+    let capacity = resp.content_length().unwrap_or(256 * 1024).min(256 * 1024) as usize;
     let mut stream = resp.bytes_stream();
     let mut pos = offset;
-    let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(capacity);
     let mut buf_at = offset;
     let max = limit.map(|l| offset + l);
     while let Some(chunk) = stream.next().await {
@@ -518,6 +605,145 @@ fn write_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> Result<()
 mod tests {
     use super::*;
 
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// Exercise reqwest, the filesystem and cancellation-safe replacement on loopback.
+    async fn download(replies: Vec<String>) -> (Result<()>, Vec<u8>, Vec<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let mut range = String::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                        range = value.to_owned();
+                    }
+                }
+                tx.send(range).unwrap();
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("Sad тест {}-{}", std::process::id(), addr.port()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("архив 1.zip");
+        std::fs::write(&dest, b"old").unwrap();
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let result = fetch_to(&client, &format!("http://{addr}/file"), &dest, None, &mut |_, _| {}).await;
+        server.abort();
+        let data = std::fs::read(&dest).unwrap();
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap(); // No temporary files left behind.
+        (result, data, rx.try_iter().collect())
+    }
+
+    #[tokio::test]
+    async fn invalid_first_range_never_becomes_a_complete_file() {
+        for header in ["", "Content-Range: bytes 0-2/*\r\n", "Content-Range: bytes 1-3/4\r\n"] {
+            let (result, data, requests) = download(vec![
+                response("206 Partial Content", header, "bad"),
+                response("200 OK", "", "good"),
+            ]).await;
+            result.unwrap();
+            assert_eq!(data, b"good");
+            assert_eq!(requests, ["bytes=0-2097151", ""]);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_or_interrupted_plain_response_preserves_previous_file() {
+        for reply in [
+            response("206 Partial Content", "Content-Range: bytes 0-2/4\r\n", "bad"),
+            response("200 OK", "", "bad").replace("Length: 3", "Length: 4"),
+            response("204 No Content", "", ""),
+        ] {
+            let (result, data, _) = download(vec![response("416 Range Not Satisfiable", "", ""), reply]).await;
+            assert!(result.is_err());
+            assert_eq!(data, b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_offset_or_ignored_segment_restarts_without_ranges() {
+        let head = response("206 Partial Content", "Content-Range: bytes 0-2097151/2097155\r\n", &"a".repeat(HEAD_CHUNK as usize));
+        for reply in [
+            response("206 Partial Content", "Content-Range: bytes 0-2/2097155\r\n", "bad"),
+            response("206 Partial Content", "Content-Range: bytes 2097152-2097154/2097157\r\n", "bad"),
+            response("200 OK", "", "new"),
+        ] {
+            let (result, data, requests) = download(vec![head.clone(), reply, response("200 OK", "", "full")]).await;
+            result.unwrap();
+            assert_eq!(data.len(), 4);
+            assert_eq!(data, b"full");
+            assert_eq!(requests, ["bytes=0-2097151", "bytes=2097152-2097154", ""]);
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_200_and_retried_206_write_exactly_the_requested_bytes() {
+        let (result, data, requests) = download(vec![response("200 OK", "", "whole")]).await;
+        result.unwrap();
+        assert_eq!(data, b"whole");
+        assert_eq!(requests.len(), 1);
+
+        let head = "a".repeat(HEAD_CHUNK as usize);
+        let tail = response("206 Partial Content", "Content-Range: bytes 2097152-2097154/2097155\r\n", "end");
+        let (result, data, requests) = download(vec![
+            response("206 Partial Content", "Content-Range: bytes 0-2097151/2097155\r\n", &head),
+            tail.trim_end_matches("nd").to_owned(), // connection drops after one byte
+            tail,
+        ]).await;
+        result.unwrap();
+        assert_eq!(data.len(), head.len() + 3);
+        assert!(data.starts_with(head.as_bytes()) && data.ends_with(b"end"));
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].starts_with("bytes=209715"));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_download_cleans_only_its_own_temporary_file() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let dir = std::env::temp_dir().join(format!("Sad abort {}-{}", std::process::id(), addr.port()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("test.zip");
+        let other = part_path(&dest);
+        std::fs::write(&other, b"other").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/file");
+        let started = tokio::sync::Notify::new();
+        let mut progress = |_, _| started.notify_one();
+        tokio::select! {
+            result = fetch_to(&client, &url, &dest, None, &mut progress) => panic!("{result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), started.notified()) => result.unwrap(),
+        }
+        server.abort();
+        let other_bytes = std::fs::read(&other).unwrap();
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(other_bytes, b"other");
+    }
+
     #[test]
     fn speed_label_units() {
         assert_eq!(speed_label(0.0), "");
@@ -529,6 +755,9 @@ mod tests {
     fn curseforge_cdn_is_never_ranged() {
         assert!(!ranges_supported("https://edge.forgecdn.net/files/1/2/a.jar"));
         assert!(!ranges_supported("https://www.curseforge.com/api/v1/mods/1/files/2/download"));
+        assert!(!ranges_supported("https://EDGE.FORGECDN.NET:443/files/a.zip"));
+        assert!(!ranges_supported("https://resources.download.minecraft.net/00/abc"));
+        assert!(ranges_supported("https://anotherforgecdn.net/path"));
         assert!(ranges_supported("https://cdn.modrinth.com/data/x/a.jar"));
         assert!(ranges_supported("https://piston-data.mojang.com/v1/objects/x/client.jar"));
     }

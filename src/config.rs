@@ -163,6 +163,13 @@ fn roaming() -> PathBuf {
 /// not be renamed yet (an old copy still holds a file), the old folder keeps
 /// being used — nothing is lost and nothing is split in two.
 pub fn data_dir() -> PathBuf {
+    // On Windows dirs::data_dir uses Known Folders, ignoring a temporary
+    // APPDATA variable. A development copy can use a truly isolated profile.
+    if std::env::var_os("MADRID_SECOND_INSTANCE").is_some() {
+        if let Some(dir) = std::env::var_os("MADRID_DEV_DATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return dir.join(APP_DIR);
+        }
+    }
     let new = roaming().join(APP_DIR);
     if !new.exists() {
         let old = roaming().join(LEGACY_NAME);

@@ -362,11 +362,11 @@ pub struct JavaVersion {
 }
 
 #[derive(Clone, Deserialize, Default)]
-#[serde(default)]
 pub struct AssetIndex {
     pub objects: HashMap<String, AssetObject>,
-    #[serde(rename = "virtual")]
+    #[serde(default, rename = "virtual")]
     pub virtual_: bool,
+    #[serde(default)]
     pub map_to_resources: bool,
 }
 
@@ -417,15 +417,9 @@ fn rule_matches(rule: &Rule) -> bool {
     true
 }
 
-/// Fast O(1) structural check for `.jar`/`.zip`/`.mrpack` files: rejects
-/// empty files, truncated streams and HTML error pages saved with HTTP 200.
+/// Check both ends of a cached JAR without parsing thousands of entries.
 pub fn is_valid_zip_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() < 22 {
-        return false;
-    }
+    use std::io::{Seek, SeekFrom};
     let Ok(mut f) = File::open(path) else {
         return false;
     };
@@ -433,26 +427,39 @@ pub fn is_valid_zip_file(path: &Path) -> bool {
     if f.read_exact(&mut magic).is_err() {
         return false;
     }
-    matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+    if !matches!(&magic, b"PK\x03\x04" | b"PK\x07\x08") {
+        return false;
+    }
+    let mut end = [0; 22];
+    if f.seek(SeekFrom::End(-22)).is_err() || f.read_exact(&mut end).is_err() {
+        return false;
+    }
+    if &end[..4] == b"PK\x05\x06" && end[20..] == [0, 0] {
+        return end[10..12] != [0, 0];
+    }
+    // Commented ZIPs have a variable-length trailer.
+    zip_has_files(f)
 }
 
 /// Full ZIP central-directory check for critical downloaded archives.
-#[allow(dead_code)]
 pub fn is_valid_zip_archive(path: &Path) -> bool {
-    if !is_valid_zip_file(path) {
-        return false;
-    }
-    let Ok(f) = File::open(path) else {
+    let Ok(mut f) = File::open(path) else {
         return false;
     };
-    zip::ZipArchive::new(std::io::BufReader::new(f)).is_ok()
+    let mut magic = [0; 4];
+    f.read_exact(&mut magic).is_ok() && matches!(&magic, b"PK\x03\x04" | b"PK\x07\x08") && zip_has_files(f)
+}
+
+fn zip_has_files(f: File) -> bool {
+    zip::ZipArchive::new(std::io::BufReader::new(f))
+        .is_ok_and(|archive| archive.file_names().any(|name| !name.ends_with('/')))
 }
 
 fn expects_zip_magic(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    matches!(ext.to_ascii_lowercase().as_str(), "jar" | "zip" | "mrpack")
+    matches!(ext.to_ascii_lowercase().as_str(), "jar" | "zip" | "mrpack" | "pack")
 }
 
 /// Parses Maven coordinates `group:artifact:version[:classifier][@ext]` into a relative path.
@@ -1570,6 +1577,42 @@ async fn install_libraries<F: FnMut(InstallEvent) + Send>(
     Ok(())
 }
 
+fn asset_index_path(game: &Path, index: &AssetIndexRef) -> PathBuf {
+    game.join("assets/indexes").join(format!("{}.json", index.id))
+}
+
+/// Existing installations stay playable offline. A fresh index is only
+/// published when all of its objects have been saved successfully.
+pub fn assets_ready(game: &Path, version: &VersionJson) -> bool {
+    version.asset_index.as_ref().is_none_or(|index| {
+        !index.id.is_empty() && !index.id.contains(['/', '\\', ':'])
+            && read_asset_index(&asset_index_path(game, index), index).is_ok()
+    })
+}
+
+fn read_asset_index(path: &Path, index: &AssetIndexRef) -> Result<AssetIndex> {
+    let bytes = std::fs::read(path)?;
+    if index.size.is_some_and(|n| n != 0 && n != bytes.len() as u64)
+        || index.sha1.as_deref().is_some_and(|sha| {
+            !sha.is_empty() && !sha.eq_ignore_ascii_case(&format!("{:x}", sha1::Sha1::digest(&bytes)))
+        })
+    {
+        bail!("Индекс ресурсов скачался не полностью");
+    }
+    let parsed: AssetIndex = serde_json::from_slice(&bytes).context("Индекс ресурсов не читается")?;
+    for (name, object) in &parsed.objects {
+        if object.hash.len() != 40 || !object.hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            bail!("Повреждён идентификатор ресурса {name}");
+        }
+        if (parsed.virtual_ || parsed.map_to_resources)
+            && (name.contains(':') || Path::new(name).components().any(|c| !matches!(c, std::path::Component::Normal(_))))
+        {
+            bail!("Неверное имя ресурса {name}");
+        }
+    }
+    Ok(parsed)
+}
+
 async fn install_assets<F: FnMut(InstallEvent) + Send>(
     client: &reqwest::Client,
     game: &Path,
@@ -1580,29 +1623,37 @@ async fn install_assets<F: FnMut(InstallEvent) + Send>(
     let Some(index_ref) = &version.asset_index else {
         return Ok(());
     };
-    let index_path = game
-        .join("assets")
-        .join("indexes")
-        .join(format!("{}.json", index_ref.id));
-    if !index_path.exists() {
-        on(InstallEvent::Stage("Индекс ресурсов".into()));
-        download_file(client, &index_ref.url, &index_path, Some(cancel)).await?;
+    if index_ref.id.is_empty() || index_ref.id.contains(['/', '\\', ':']) {
+        bail!("Некорректное имя индекса ресурсов");
     }
-    let text = std::fs::read_to_string(&index_path)?;
-    let index: AssetIndex = serde_json::from_str(&text).context("Индекс ресурсов не читается")?;
+    let index_path = asset_index_path(game, index_ref);
+    let pending = index_path.with_extension("json.pending");
+    let (index, publish) = match read_asset_index(&index_path, index_ref) {
+        Ok(index) => (index, false),
+        Err(_) => {
+            if index_path.is_file() {
+                std::fs::remove_file(&index_path)?;
+            }
+            let index = match read_asset_index(&pending, index_ref) {
+                Ok(index) => index,
+                Err(_) => {
+                    on(InstallEvent::Stage("Индекс ресурсов".into()));
+                    download_file_progress(client, &index_ref.url, &pending, Some(cancel), &mut |_, _| {}).await?;
+                    read_asset_index(&pending, index_ref)?
+                }
+            };
+            (index, true)
+        }
+    };
     let objects_dir = game.join("assets").join("objects");
     // Several names can share one hash (one file on disk).
     let unique = unique_objects(&index);
     let total = unique.len() as u64;
-    if total == 0 {
-        return Ok(());
-    }
     on(InstallEvent::Stage(format!("Ресурсы · {total}")));
 
     // Thousands of tiny files: latency, not bandwidth, is the limit —
     // many requests in flight on pooled connections hide it.
     // 128 in flight measured best (277 → 323 files/s vs 64; 192 adds nothing).
-    let sem = Arc::new(Semaphore::new(128));
     let mut set = tokio::task::JoinSet::new();
     let plan = asset_plan(&unique, &objects_dir);
     // The bar moves by bytes, not by files: music is a few big files
@@ -1622,35 +1673,40 @@ async fn install_assets<F: FnMut(InstallEvent) + Send>(
             });
         }
     };
-    // `net::fetch_to` spreads the requests over several connections.
-    for job in plan {
+    // Stop scheduling on a permanent failure, but let in-flight downloads
+    // finish so that the next attempt can reuse them.
+    let mut remaining = plan.into_iter();
+    let mut failure = None;
+    loop {
         if cancel.load(Ordering::Relaxed) {
             bail!("Отменено");
         }
-        let client = client.clone();
-        let permit = sem.clone().acquire_owned().await?;
-        set.spawn(async move {
-            let _permit = permit;
-            let _ = download_file(&client, &job.url, &job.dest, None).await;
-            job.size.max(1)
-        });
-        // Collect whatever finished meanwhile, without waiting.
-        while let Some(res) = set.try_join_next() {
-            done += 1;
-            bytes_done += res.unwrap_or(0);
-            report(done, bytes_done, on);
+        while failure.is_none() && set.len() < 128 {
+            let Some(job) = remaining.next() else { break };
+            let client = client.clone();
+            set.spawn(async move { download_asset(&client, job).await });
+        }
+        let result = tokio::select! {
+            done = set.join_next() => match done {
+                Some(result) => result,
+                None => break,
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => continue,
+        };
+        match result.context("Загрузка ресурса прервалась").and_then(|r| r) {
+            Ok(size) => {
+                done += 1;
+                bytes_done += size;
+                report(done, bytes_done, on);
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
         }
     }
-    while let Some(res) = set.join_next().await {
-        done += 1;
-        bytes_done += res.unwrap_or(0);
-        report(done, bytes_done, on);
+    if let Some(error) = failure {
+        return Err(error).context("Не удалось скачать ресурсы Minecraft");
     }
-    on(InstallEvent::Progress {
-        done: bytes_total,
-        total: bytes_total,
-        label: "Ресурсы готовы".into(),
-    });
 
     if index.virtual_ || index.map_to_resources {
         let target = if index.map_to_resources {
@@ -1659,20 +1715,25 @@ async fn install_assets<F: FnMut(InstallEvent) + Send>(
             game.join("assets").join("virtual").join(&index_ref.id)
         };
         for (name, object) in &index.objects {
-            if object.hash.len() < 2 {
-                continue;
-            }
             let src = objects_dir.join(&object.hash[..2]).join(&object.hash);
             let dst = target.join(name);
-            if dst.exists() {
+            if std::fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == object.size) {
                 continue;
             }
             if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)?;
             }
-            let _ = std::fs::copy(src, dst);
+            std::fs::copy(src, dst).with_context(|| format!("Не удалось сохранить ресурс {name}"))?;
         }
     }
+    if publish {
+        std::fs::rename(pending, index_path)?;
+    }
+    on(InstallEvent::Progress {
+        done: bytes_total,
+        total: bytes_total,
+        label: "Ресурсы готовы".into(),
+    });
     Ok(())
 }
 
@@ -1681,6 +1742,21 @@ struct AssetJob {
     url: String,
     dest: PathBuf,
     size: u64,
+}
+
+async fn download_asset(client: &reqwest::Client, job: AssetJob) -> Result<u64> {
+    // asset_plan already rejected this file. The generic cache in
+    // download_file would accept any non-empty object without an extension.
+    download_checked(client, &job.url, &job.dest, None, &mut |_, _| {}, |tmp| {
+        let mut hasher = sha1::Sha1::new();
+        let size = std::io::copy(&mut File::open(tmp)?, &mut hasher)?;
+        let sha = format!("{:x}", hasher.finalize());
+        if (job.size != 0 && size != job.size) || job.dest.file_name() != Some(sha.as_ref()) {
+            bail!("Скачан повреждённый ресурс Minecraft");
+        }
+        Ok(())
+    }).await?;
+    Ok(job.size.max(1))
 }
 
 /// Index objects without duplicate hashes.
@@ -1732,52 +1808,13 @@ pub async fn download_file(
         if meta.len() > 0 && (!want_zip || is_valid_zip_file(dest)) {
             return Ok(());
         }
-        let _ = std::fs::remove_file(dest);
     }
-    // Flaky links drop a request now and then; a 4xx is final, the rest retry.
-    let mut attempt = 0u32;
-    loop {
-        attempt += 1;
-        match download_once(client, url, dest, cancel).await {
-            Ok(()) => {
-                if want_zip && !is_valid_zip_file(dest) {
-                    let _ = std::fs::remove_file(dest);
-                    if attempt >= 3 {
-                        bail!("Скачан повреждённый архив (не ZIP/JAR)");
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
-                    continue;
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                let fatal = e.to_string().contains("Отменено")
-                    || e
-                        .downcast_ref::<reqwest::Error>()
-                        .and_then(|re| re.status())
-                        .map(|s| s.is_client_error())
-                        .unwrap_or(false);
-                if fatal || attempt >= 3 {
-                    return Err(e);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
-            }
-        }
-    }
+    download_file_progress(client, url, dest, cancel, &mut |_, _| {}).await
 }
 
 /// `name.jar` → `name.jar.part`: unique per target, never shared by two files.
 pub fn part_path(dest: &Path) -> PathBuf {
     crate::net::part_path(dest)
-}
-
-async fn download_once(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<()> {
-    crate::net::fetch_to(client, url, dest, cancel, &mut |_, _| {}).await
 }
 
 /// Like [`download_file`], reporting `(done, total)` bytes while it runs —
@@ -1789,22 +1826,29 @@ pub async fn download_file_progress(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<()> {
+    download_checked(client, url, dest, cancel, progress, |_| Ok(())).await
+}
+
+pub(crate) async fn download_checked(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: &mut (dyn FnMut(u64, u64) + Send),
+    check: impl Fn(&Path) -> Result<()> + Send + Sync,
+) -> Result<()> {
     let want_zip = expects_zip_magic(dest);
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        match crate::net::fetch_to(client, url, dest, cancel, progress).await {
-            Ok(()) => {
-                if want_zip && !is_valid_zip_file(dest) {
-                    let _ = std::fs::remove_file(dest);
-                    if attempt >= 3 {
-                        bail!("Скачан повреждённый архив (не ZIP/JAR)");
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
-                    continue;
-                }
-                return Ok(());
+        let result = crate::net::fetch_checked(client, url, dest, cancel, progress, |tmp| {
+            if want_zip && !is_valid_zip_archive(tmp) {
+                bail!("Скачан повреждённый архив (не ZIP/JAR)");
             }
+            check(tmp)
+        }).await;
+        match result {
+            Ok(()) => return Ok(()),
             Err(e) => {
                 let fatal = e.to_string().contains("Отменено")
                     || e
@@ -1889,6 +1933,13 @@ pub fn required_java(cfg: &Config, id: &str) -> u32 {
 mod live_tests {
     use super::*;
 
+    fn temp_game(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("sad-{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     fn obj(hash: &str, size: u64) -> AssetObject {
         AssetObject { hash: hash.into(), size }
     }
@@ -1908,6 +1959,125 @@ mod live_tests {
         let sizes: Vec<u64> = plan.iter().map(|j| j.size).collect();
         assert_eq!(sizes, vec![5_000_000, 300, 10]);
         assert!(plan[0].url.ends_with("/bb/bb22"));
+    }
+
+    #[tokio::test]
+    async fn assets_do_not_report_success_for_a_short_cached_file_offline() {
+        let game = temp_game("ресурсы офлайн");
+        ensure_layout(&game);
+        let sha = "a9993e364706816aba3e25717850c26c9cd0d89d"; // abc
+        let file = game.join("assets/objects/a9").join(sha);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"a").unwrap();
+        let index = game.join("assets/indexes/test.json");
+        let text = format!(r#"{{"objects":{{"test":{{"hash":"{sha}","size":3}}}}}}"#);
+        std::fs::write(&index, &text).unwrap();
+        let version = VersionJson {
+            asset_index: Some(AssetIndexRef { id: "test".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        // Never contact the real CDN, even if an asset needs repair.
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:0").unwrap())
+            .build().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ready = false;
+        let mut on = |e| {
+            if matches!(e, InstallEvent::Progress { label, .. } if label == "Ресурсы готовы") {
+                ready = true;
+            }
+        };
+        let result = install_assets(&client, &game, &version, &cancel, &mut on).await;
+        assert!(result.is_err(), "Слишком короткий файл приняли за целый");
+        assert!(!ready);
+        assert!(assets_ready(&game, &version), "Старый индекс доступен офлайн");
+        std::fs::write(&file, b"abc").unwrap();
+        install_assets(&client, &game, &version, &cancel, &mut |_| {}).await.unwrap();
+        assert_eq!(std::fs::read_to_string(index).unwrap(), text);
+        std::fs::remove_dir_all(game).unwrap();
+    }
+
+    #[tokio::test]
+    async fn assets_recover_corrupt_index_and_only_publish_it_after_download() {
+        use std::io::Write;
+        let game = temp_game("index");
+        ensure_layout(&game);
+        let index = game.join("assets/indexes/test.json");
+        std::fs::write(&index, b"<html>403</html>").unwrap();
+        let sha = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        let text = format!(r#"{{"objects":{{"test":{{"hash":"{sha}","size":3}}}}}}"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let version = VersionJson {
+            asset_index: Some(AssetIndexRef {
+                id: "test".into(),
+                url: format!("http://{}/index", listener.local_addr().unwrap()),
+                size: Some(text.len() as u64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0u8; 2048]).unwrap() > 0);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        // The object cannot be saved because its parent is a file.
+        let bucket = game.join("assets/objects/a9");
+        std::fs::write(&bucket, b"busy").unwrap();
+        let result = install_assets(&client, &game, &version, &cancel, &mut |_| {}).await;
+        assert!(result.is_err());
+        assert!(!index.exists(), "Нерабочий индекс остался в игре");
+        assert!(!assets_ready(&game, &version));
+        server.join().unwrap();
+        std::fs::remove_file(&bucket).unwrap();
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::write(bucket.join(sha), b"abc").unwrap();
+        // The index server is gone. Resume from the saved copy.
+        install_assets(&client, &game, &version, &cancel, &mut |_| {}).await.unwrap();
+        assert!(index.is_file());
+        assert!(assets_ready(&game, &version));
+        std::fs::remove_dir_all(game).unwrap();
+    }
+
+    /// Downloads a real Mojang index and samples of different sizes, then
+    /// verifies that the repaired files are skipped on the next attempt.
+    #[test]
+    #[ignore]
+    fn live_assets_integrity() {
+        let game = temp_game("ресурсы Minecraft");
+        ensure_layout(&game);
+        crate::net::rt().block_on(async {
+            let client = crate::net::client();
+            let manifest = client.get(MANIFEST_URL).send().await.unwrap()
+                .error_for_status().unwrap().json::<Manifest>().await.unwrap();
+            let release = manifest.versions.iter().find(|v| v.id == "1.20.1").unwrap();
+            let version = client.get(&release.url).send().await.unwrap()
+                .error_for_status().unwrap().json::<VersionJson>().await.unwrap();
+            let index_ref = version.asset_index.as_ref().unwrap();
+            let path = asset_index_path(&game, index_ref);
+            download_file(&client, &index_ref.url, &path, None).await.unwrap();
+            let index = read_asset_index(&path, index_ref).unwrap();
+            let mut objects = unique_objects(&index);
+            objects.sort_by_key(|o| o.size);
+            let n = objects.len();
+            let sample = [objects[n/4].clone(), objects[n/2].clone(), objects[n-1].clone()];
+            let dir = game.join("assets/objects");
+            let mut plan = asset_plan(&sample, &dir);
+            assert_eq!(plan.len(), 3);
+            let broken = &plan[0].dest;
+            std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            std::fs::write(broken, b"<html>403</html>").unwrap();
+            for job in plan.drain(..) {
+                let expected = job.size;
+                let bytes = download_asset(&client, job).await.unwrap();
+                assert_eq!(bytes, expected);
+                println!("Minecraft 1.20.1: {bytes} байт, SHA-1 совпадает");
+            }
+            assert!(asset_plan(&sample, &dir).is_empty());
+        });
+        std::fs::remove_dir_all(game).unwrap();
     }
 
     #[test]
@@ -1944,18 +2114,15 @@ mod live_tests {
     }
 
     /// Fresh install into an empty folder with a timestamp per stage —
-    /// shows where the time goes. `MADRID_GAME=<dir>` keeps the folder,
+    /// shows where the time goes. `MADRID_GAME=<dir>` reuses and keeps the folder,
     /// `MADRID_LOADER=forge|fabric|vanilla`, `MADRID_MC=1.20.1`.
     /// `cargo test --release live_install_timing -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn live_install_timing() {
-        let mut cfg = crate::config::load();
-        let dir = std::env::var("MADRID_GAME").map(PathBuf::from).unwrap_or_else(|_| {
-            std::env::temp_dir().join(format!("sad-install-{}", std::process::id()))
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-        cfg.game_dir = dir.display().to_string();
+        let keep = std::env::var_os("MADRID_GAME").filter(|p| !p.is_empty());
+        let dir = keep.as_ref().map(PathBuf::from).unwrap_or_else(|| temp_game("install"));
+        let cfg = Config { game_dir: dir.display().to_string(), ..Default::default() };
         let mc = std::env::var("MADRID_MC").unwrap_or_else(|_| "1.20.1".into());
         let loader = match std::env::var("MADRID_LOADER").as_deref() {
             Ok("fabric") => Loader::Fabric,
@@ -2022,7 +2189,7 @@ mod live_tests {
         }
         let total_mb = (crate::net::bytes_total() - start_bytes) as f64 / 1048576.0;
         println!("ИТОГО {:.2}s, {:.1} МБ, {:?}", t0.elapsed().as_secs_f64(), total_mb, res.as_ref().map(|s| s.as_str()));
-        if std::env::var("MADRID_GAME").is_err() {
+        if keep.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
         }
         res.expect("install");
@@ -2056,6 +2223,11 @@ mod live_tests {
         assert!(!is_valid_zip_archive(&trunc_zip));
         assert!(is_valid_zip_file(&good_jar));
         assert!(is_valid_zip_archive(&good_jar));
+        let mut bytes = std::fs::read(&good_jar).unwrap();
+        bytes.truncate(bytes.len() - 12);
+        std::fs::write(&trunc_zip, bytes).unwrap();
+        assert!(!is_valid_zip_file(&trunc_zip));
+        assert!(!is_valid_zip_archive(&trunc_zip));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

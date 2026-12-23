@@ -125,10 +125,11 @@ impl Launcher {
                         .inner_margin(egui::Margin::symmetric(20, 18));
                     frame.show(ui, |ui| {
                         ui.set_width(left_w - 42.0);
-                        ui.horizontal(|ui| {
+                        let stacked = ui.available_width() < 610.0;
+                        let profile = |ui: &mut Ui| {
                             avatar_face(ui, skin, &nickname, &face, 66.0);
                             ui.add_space(12.0);
-                            let info_w = (ui.available_width() - 262.0).max(120.0);
+                            let info_w = (ui.available_width() - if stacked { 0.0 } else { 298.0 }).max(100.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(info_w, 66.0),
                                 Layout::top_down(Align::Min),
@@ -159,36 +160,46 @@ impl Launcher {
                                     });
                                 },
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if play_button(ui, skin, running).clicked() {
-                                    if running {
-                                        stop_now = true;
-                                    } else {
-                                        launch_now = true;
-                                    }
+                        };
+                        let actions = |ui: &mut Ui| {
+                            if play_button(ui, skin, running).clicked() {
+                                if running {
+                                    stop_now = true;
+                                } else {
+                                    launch_now = true;
                                 }
-                                if widgets::button(ui, skin, "На сервер", Btn::Outline, true)
-                                    .on_hover_text(if mc_port > 0 {
-                                        "Зайти на свой локальный сервер"
-                                    } else {
-                                        "Открыть вкладку «Игра с другом» / сервер"
-                                    })
-                                    .clicked()
-                                {
-                                    if mc_port > 0 {
-                                        launch_server = true;
-                                    } else {
-                                        go_server = true;
-                                    }
+                            }
+                            if widgets::button(ui, skin, "На сервер", Btn::Outline, true)
+                                .on_hover_text(if mc_port > 0 {
+                                    "Зайти на свой локальный сервер"
+                                } else {
+                                    "Открыть вкладку «Игра с другом» / сервер"
+                                })
+                                .clicked()
+                            {
+                                if mc_port > 0 {
+                                    launch_server = true;
+                                } else {
+                                    go_server = true;
                                 }
+                            }
+                        };
+                        if stacked {
+                            ui.horizontal(profile);
+                            ui.add_space(6.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+                        } else {
+                            ui.horizontal(|ui| {
+                                profile(ui);
+                                ui.with_layout(Layout::right_to_left(Align::Center), actions);
                             });
-                        });
+                        }
                         ui.add_space(16.0);
                         widgets::hairline(ui, skin.line_soft());
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             let w = ui.available_width();
-                            let col = w / 3.0;
+                            let col = (w - 2.0 * ui.spacing().item_spacing.x) / 3.0;
                             let loader = if spec.version.is_empty() {
                                 spec.loader.label().to_string()
                             } else {
@@ -226,7 +237,7 @@ impl Launcher {
                             ui,
                             skin,
                             "Папка игры",
-                            &truncate(&self.cfg.instance_dir().display().to_string(), 58),
+                            &self.cfg.instance_dir().display().to_string(),
                             true,
                         );
                     });
@@ -620,8 +631,8 @@ impl Launcher {
                         status_row(
                             ui,
                             skin,
-                            "Сборка",
-                            &format!("{build_count} в списке"),
+                            "К установке",
+                            &build_count.to_string(),
                             build_count > 0,
                         );
                         let eff_mem = crate::launch::effective_memory_mb(
@@ -630,7 +641,7 @@ impl Launcher {
                             crate::platform::total_ram_mb(),
                         );
                         let mem_label = if eff_mem != self.cfg.memory_mb {
-                            format!("{eff_mem} МБ (пак)")
+                            format!("{eff_mem} МБ (авто)")
                         } else {
                             format!("{eff_mem} МБ")
                         };
@@ -732,7 +743,6 @@ impl Launcher {
                 Ok(_) => {
                     self.invalidate_profile_state();
                     self.toast("Сборка активирована");
-                    self.touch_mods();
                 }
                 Err(e) => {
                     self.toast(format!("Ошибка переключения: {e}"));

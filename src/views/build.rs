@@ -357,7 +357,7 @@ impl Launcher {
                                     format!("Вышла версия {} · {date} ({ago})", super::truncate(&newer.name, 40))
                                 };
                                 ui.label(RichText::new(text).font(theme::body(12.0)).color(skin.ink()));
-                                let busy = self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false);
+                                let busy = self.build_busy() || self.mod_task.as_ref().is_some_and(|t| !t.finished);
                                 if widgets::button_sized(ui, skin, "Обновить сборку", Btn::Primary, !busy, 26.0, 11.0, 12.0)
                                     .on_hover_text("Скачать новую версию пака в эту же сборку — миры, скриншоты и настройки останутся")
                                     .clicked()
@@ -483,6 +483,16 @@ impl Launcher {
         }
 
         if let Some(pid) = delete_profile_id {
+            if self.build_busy() || self.mod_task.as_ref().is_some_and(|t| !t.finished)
+                || self.install.as_ref().is_some_and(|t| !t.finished)
+            {
+                self.toast("Дождитесь окончания установки");
+                return;
+            }
+            if self.shared.is_game_running() {
+                self.toast("Сначала закройте игру");
+                return;
+            }
             match profiles::delete_profile(&mut self.cfg, &pid) {
                 Ok(_) => {
                     self.toast("Сборка удалена");
@@ -523,20 +533,13 @@ impl Launcher {
                 .add_filter("Minecraft Mod (.jar)", &["jar"])
                 .pick_file()
             {
-                if let Ok(bytes) = std::fs::read(&picked) {
-                    let file_name = picked
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "custom_mod.jar".to_string());
-                    match profiles::add_jar_to_profile(&self.cfg, &current_profile.id, &file_name, &bytes) {
-                        Ok(_) => {
-                            self.toast(format!("Добавлен мод: {file_name}"));
-                            self.touch_mods();
-                        }
-                        Err(e) => {
-                            self.toast(format!("Не удалось добавить: {e}"));
-                        }
+                let dir = profiles::profile_mods_dir(&self.cfg, &current_profile.id);
+                match profiles::import_jar(&dir, &picked) {
+                    Ok(_) => {
+                        self.toast(format!("Добавлен мод {}", picked.file_name().unwrap_or_default().to_string_lossy()));
+                        self.touch_mods();
                     }
+                    Err(e) => self.toast(format!("Не удалось добавить мод. {e}")),
                 }
             }
         }
@@ -556,6 +559,17 @@ impl Launcher {
             self.update_pack_build(&ctx, &profile);
         }
         if go_to_catalog {
+            if self.cfg.active_profile != current_profile.id {
+                if let Err(e) = profiles::switch_profile(&mut self.cfg, &current_profile.id) {
+                    self.toast(format!("Не удалось выбрать сборку. {e}"));
+                    return;
+                }
+                self.invalidate_profile_state();
+                self.touch_mods();
+            }
+            self.detail = None;
+            self.detail_rx = None;
+            self.detail_body = None;
             self.go(crate::app::Tab::Mods);
             self.mods_page = 0; // Catalog
         }

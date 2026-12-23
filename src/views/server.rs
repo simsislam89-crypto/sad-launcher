@@ -566,7 +566,7 @@ impl Launcher {
                     );
 
                     if p.host {
-                        let pill_w = ((w - 410.0) / 2.0).clamp(112.0, 166.0);
+                        let pill_w = ((w - 330.0) / 2.0).clamp(112.0, 166.0);
                         ui.allocate_ui_with_layout(
                             Vec2::new(w, 30.0),
                             Layout::left_to_right(Align::Center),
@@ -666,7 +666,10 @@ impl Launcher {
             let lan_full = lan_ip.as_ref().map(|ip| format!("{ip}:{show_port}"));
             let pub_full = my_public.as_ref().map(|ip| format!("{ip}:{show_port}"));
 
-            let pill_w = ((w - 400.0) / 2.0).clamp(112.0, 175.0);
+            let compact = w < 730.0;
+            let copy_label = if compact { "" } else { "Копировать" };
+            let controls = if compact { 278.0 } else { 410.0 };
+            let pill_w = ((w - controls) / 2.0).clamp(112.0, 175.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(w, 28.0),
                 Layout::left_to_right(Align::Center),
@@ -710,19 +713,18 @@ impl Launcher {
                         ui,
                         skin,
                         crate::icons::Icon::Copy,
-                        "Копировать",
+                        copy_label,
                         Btn::Outline,
-                        true,
+                        lan_full.is_some(),
                         26.0,
                         10.5,
                         8.0,
                     )
+                    .on_hover_text("Скопировать адрес в локальной сети")
                     .clicked()
                     {
                         if let Some(a) = &lan_full {
                             copy_str = Some((a.clone(), "Адрес для одной сети скопирован"));
-                        } else {
-                            copy_str = Some((format!("127.0.0.1:{show_port}"), "Скопирован локальный адрес"));
                         }
                     }
 
@@ -734,19 +736,18 @@ impl Launcher {
                         ui,
                         skin,
                         crate::icons::Icon::Copy,
-                        "Копировать",
+                        copy_label,
                         Btn::Outline,
-                        true,
+                        pub_full.is_some(),
                         26.0,
                         10.5,
                         8.0,
                     )
+                    .on_hover_text("Скопировать внешний адрес")
                     .clicked()
                     {
                         if let Some(a) = &pub_full {
                             copy_str = Some((a.clone(), "Внешний адрес скопирован"));
-                        } else if let Some(a) = &lan_full {
-                            copy_str = Some((a.clone(), "Внешний IP определяется — скопирован сетевой адрес"));
                         }
                     }
                 },

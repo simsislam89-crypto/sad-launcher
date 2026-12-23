@@ -118,6 +118,9 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
     let game = cfg.game_dir();
     minecraft::ensure_layout(&game);
     let instance = cfg.instance_dir();
+    if instance.join(crate::mods::PACK_PENDING).try_exists()? {
+        bail!("Модпак установлен не полностью. Нажмите «Докачать» на старте");
+    }
     let _ = std::fs::create_dir_all(instance.join("mods"));
     shared.set_game_target(instance.clone(), minecraft::describe_version(&game, id).1);
 
@@ -244,7 +247,9 @@ pub fn launch(shared: &Arc<Shared>, cfg: &Config, id: &str, connect: Option<&str
     if let Err(e) = crate::effects::apply_to_instance(&instance, &mc, &effects_cfg, jar) {
         shared.log(crate::shared::LogKind::Warn, format!("Эффекты не применились: {e:#}"));
     }
-    crate::util::prefer_dedicated_gpu(&java.path);
+    if !cfg!(test) {
+        crate::util::prefer_dedicated_gpu(&java.path);
+    }
     // No console + ABOVE_NORMAL priority on Windows: the game wins CPU time
     // over background apps (browser tabs, updaters), never over the system.
     let mut cmd = crate::platform::game_command(&java.path);
@@ -443,7 +448,8 @@ pub fn ready_to_launch(cfg: &Config, id: &str) -> bool {
     let game = cfg.game_dir();
     match resolve(&game, id) {
         Ok(r) => {
-            java_for(cfg, id, r.java_major).is_some()
+            minecraft::assets_ready(&game, &r.json)
+                && java_for(cfg, id, r.java_major).is_some()
                 && missing_required_files(&game, &r).is_empty()
         }
         Err(_) => false,
@@ -496,8 +502,9 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 pub fn effective_memory_mb(cfg_mem: u32, pack_rec: u32, host_ram_mb: Option<u32>) -> u32 {
     let base = cfg_mem.clamp(512, 32768);
     if let Some(total) = host_ram_mb {
-        let safe_max = total.saturating_sub(2048).min(total * 3 / 4).max(2048);
-        let auto_ceiling = total.saturating_sub(3072).min(total * 3 / 4).max(2048);
+        let ceiling = ((total as u64 * 3 / 4) as u32).clamp(512, 32768);
+        let safe_max = total.saturating_sub(2048).max(2048).min(ceiling);
+        let auto_ceiling = total.saturating_sub(3072).max(2048).min(ceiling);
         let wanted = if pack_rec > base {
             pack_rec.min(auto_ceiling).max(base)
         } else {
@@ -507,6 +514,10 @@ pub fn effective_memory_mb(cfg_mem: u32, pack_rec: u32, host_ram_mb: Option<u32>
     } else {
         base.max(pack_rec).clamp(512, 32768)
     }
+}
+
+pub fn initial_heap_mb(mem: u32) -> u32 {
+    (mem / 4).clamp(512, 1024)
 }
 
 fn build_args(
@@ -558,7 +569,7 @@ fn build_args(
 
     let pack_rec = crate::profiles::get_active_profile(cfg).recommended_ram_mb;
     let mem = effective_memory_mb(cfg.memory_mb, pack_rec, crate::platform::total_ram_mb());
-    let xms = (mem / 4).clamp(512, 1024);
+    let xms = initial_heap_mb(mem);
     let mut out: Vec<String> = vec![
         format!("-Xmx{mem}M"),
         format!("-Xms{xms}M"),
@@ -1312,6 +1323,45 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "отдельная MADRID_DEV_DATA и свежая установка 1.20.1 в MADRID_GAME"]
+    fn live_vanilla_start_and_stop() {
+        assert_eq!(std::env::var("MADRID_SECOND_INSTANCE").as_deref(), Ok("1"));
+        let data = PathBuf::from(std::env::var_os("MADRID_DEV_DATA").unwrap());
+        assert!(data.is_absolute() && config::data_dir().starts_with(&data));
+        let cfg = Config {
+            game_dir: std::env::var("MADRID_GAME").unwrap(),
+            active_profile: format!("qa-vanilla-{}", std::process::id()),
+            nickname: "Тест_Игрок".into(),
+            loader: "vanilla".into(),
+            memory_mb: 1024,
+            ..Default::default()
+        };
+        assert!(cfg.game_dir().is_absolute() && cfg.instance_dir().starts_with(&data));
+        let shared = crate::app::new_shared(cfg.clone());
+        let instance = cfg.instance_dir();
+        std::fs::create_dir_all(&instance).unwrap();
+        crate::mods::mark_pack_pending(&instance).unwrap();
+        let err = launch(&shared, &cfg, "1.20.1", None).unwrap_err();
+        assert!(err.to_string().contains("не полностью") && !shared.is_game_running());
+        std::fs::remove_file(instance.join(crate::mods::PACK_PENDING)).unwrap();
+        assert!(ready_to_launch(&cfg, "1.20.1"));
+        launch(&shared, &cfg, "1.20.1", None).expect("запуск Java");
+        let start = std::time::Instant::now();
+        let mut loaded = false;
+        while shared.is_game_running() && start.elapsed().as_secs() < 100 {
+            let log = shared.game_log_tail(300).join("\n");
+            if log.contains("Created:") && log.contains("atlas") {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let stopped = stop(&shared);
+        assert!(loaded && stopped, "Игра не дошла до загрузки текстур");
+        assert!(!shared.is_game_running());
+    }
+
+    #[test]
     fn ignore_list_gets_the_shared_vanilla_jar() {
         let arg = "-DignoreList=bootstraplauncher,securejarhandler,forge-,1.20.1-forge-47.4.20.jar".to_string();
         assert_eq!(
@@ -1585,6 +1635,11 @@ x = 1
 
     #[test]
     fn effective_memory_mb_respects_pack_and_host_limits() {
+        assert_eq!(super::effective_memory_mb(4096, 6144, Some(2048)), 1536);
+        assert_eq!(super::effective_memory_mb(4096, u32::MAX, Some(u32::MAX)), 32768);
+        assert_eq!(super::initial_heap_mb(1024), 512);
+        assert_eq!(super::initial_heap_mb(3072), 768);
+        assert_eq!(super::initial_heap_mb(8192), 1024);
         assert_eq!(super::effective_memory_mb(4096, 6144, Some(16384)), 6144);
         assert_eq!(super::effective_memory_mb(4096, 6144, Some(8192)), 5120);
         assert_eq!(super::effective_memory_mb(4096, 6144, Some(4096)), 2048);

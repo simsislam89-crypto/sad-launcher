@@ -351,8 +351,19 @@ pub fn set_profile_dir(cfg: &Config, profile_id: &str, custom_dir: &str) -> Resu
     Ok(())
 }
 
-/// The build of a modpack. The same pack installed again reuses its build:
-/// mods and configs are replaced, worlds, screenshots and options stay.
+/// Different catalogs (and different authors) can use the same title.
+/// Only builds created before project ids were stored need a title match.
+fn find_modpack_profile(profiles: &[Profile], title: &str, source: &str) -> Option<usize> {
+    profiles.iter().position(|p| {
+        p.kind == ProfileKind::Modpack && !source.is_empty() && p.source == source
+    }).or_else(|| {
+        profiles.iter().position(|p| {
+            p.kind == ProfileKind::Modpack && p.source.is_empty() && p.name == title.trim()
+        })
+    })
+}
+
+/// Reuse the same build when a project is reinstalled or updated.
 pub fn upsert_modpack_profile(
     cfg: &Config,
     title: &str,
@@ -361,9 +372,8 @@ pub fn upsert_modpack_profile(
     stamp: &PackStamp,
 ) -> Result<Profile> {
     let mut profiles = load_profiles();
-    let existing = profiles.iter().position(|p| {
-        p.kind == ProfileKind::Modpack && ((!source.is_empty() && p.source == source) || p.name == title)
-    });
+    let existing = find_modpack_profile(&profiles, title, source);
+    let previous_file = existing.map(|i| profiles[i].pack_file.clone());
     let description = format!("Модпак · {}", spec.title());
     let profile = match existing {
         Some(i) => {
@@ -379,9 +389,7 @@ pub fn upsert_modpack_profile(
             if stamp.recommended_ram_mb > 0 {
                 p.recommended_ram_mb = stamp.recommended_ram_mb;
             }
-            let p = p.clone();
-            clear_for_reinstall(&cfg.instance_dir_for(&p.id));
-            p
+            p.clone()
         }
         None => {
             let id = unique_id(&profiles, &format!("pack-{}", sanitize_id(title)));
@@ -405,31 +413,51 @@ pub fn upsert_modpack_profile(
             p
         }
     };
+    let root = cfg.instance_dir_for(&profile.id);
+    prepare_pack_dir(&profiles_dir(), &root, &profile, previous_file.as_deref())?;
     save_profiles(&profiles)?;
-    std::fs::create_dir_all(profile_mods_dir(cfg, &profile.id))?;
     Ok(profile)
 }
 
+fn prepare_pack_dir(managed: &Path, root: &Path, profile: &Profile, previous_file: Option<&str>) -> Result<()> {
+    // A retry of the same release reuses verified files in fetch_pack_file.
+    let replace = previous_file.is_some_and(|old| old.is_empty() || old != profile.pack_file);
+    if replace {
+        // A manually selected directory may contain unrelated files. A link
+        // in profiles/ can also point to a different build or external data.
+        if root.parent() != Some(managed) || root.file_name() != Some(profile.id.as_ref()) {
+            bail!("Для обновления верните стандартную папку сборки. Выбранная папка останется без изменений.");
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(root) {
+            if !meta.is_dir() || root.canonicalize()? != managed.canonicalize()?.join(&profile.id) {
+                bail!("Папка сборки перенаправлена. Верните стандартную папку перед обновлением.");
+            }
+        }
+    }
+    std::fs::create_dir_all(root)?;
+    crate::mods::mark_pack_pending(root)?;
+    if replace {
+        clear_for_reinstall(root)?;
+    }
+    std::fs::create_dir_all(root.join("mods"))?;
+    Ok(())
+}
+
 /// Wipes a pack build for a clean reinstall, keeping the player's own data.
-fn clear_for_reinstall(dir: &Path) {
-    const KEEP: [&str; 5] = ["saves", "screenshots", "options.txt", "servers.dat", "logs"];
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn clear_for_reinstall(dir: &Path) -> Result<()> {
+    const KEEP: [&str; 6] = ["saves", "screenshots", "options.txt", "servers.dat", "logs", crate::mods::PACK_PENDING];
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if KEEP.contains(&name.as_str()) {
+        if KEEP.iter().any(|keep| name.eq_ignore_ascii_case(keep)) || entry.file_type()?.is_symlink() {
             continue;
         }
         let path = entry.path();
         if !crate::remove::try_trash(&path) {
-            if path.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
+            bail!("Не удалось заменить «{name}». Закройте игру и повторите обновление.");
         }
     }
+    Ok(())
 }
 
 /// Deletes a build and its folder. The active one falls back to default.
@@ -588,11 +616,41 @@ pub fn delete_profile_mod(cfg: &Config, profile_id: &str, file_name: &str) -> Re
     Ok(())
 }
 
-pub fn add_jar_to_profile(cfg: &Config, profile_id: &str, file_name: &str, data: &[u8]) -> Result<()> {
-    let dir = profile_mods_dir(cfg, profile_id);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(file_name), data)?;
-    Ok(())
+/// Check the staged archive before replacing an installed mod. Writing the
+/// destination in place would also overwrite hard links in other profiles.
+pub fn import_jar(dir: &Path, source: &Path) -> Result<()> {
+    let name = source.file_name().context("Выберите файл мода .jar")?;
+    if !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jar")) {
+        bail!("Выберите файл мода с расширением .jar");
+    }
+    let mut input = std::fs::File::open(source).context("Не удалось открыть мод")?;
+    let size = input.metadata()?.len();
+    if !crate::minecraft::is_valid_zip_file(source) {
+        bail!("Файл мода пуст или повреждён. Скачайте его заново.");
+    }
+    std::fs::create_dir_all(dir)?;
+    let dest = dir.join(name).with_extension("jar");
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
+    let temp = dir.join(format!(".sad-import-{stamp}.tmp"));
+    let mut output = std::fs::File::create_new(&temp)?;
+    let result = (|| -> Result<()> {
+        if std::io::copy(&mut input, &mut output)? != size {
+            bail!("Размер мода изменился. Повторите добавление.");
+        }
+        drop(input);
+        drop(output);
+        let archive = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&temp)?))
+            .context("Мод повреждён. Скачайте его заново.")?;
+        if !archive.file_names().any(|name| !name.ends_with('/')) {
+            bail!("В архиве мода нет файлов. Скачайте его заново.");
+        }
+        drop(archive);
+        std::fs::rename(&temp, &dest).context("Не удалось заменить мод. Закройте игру и повторите.")
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 // ---------------------------------------------------------------- migration
@@ -670,6 +728,86 @@ fn move_files(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("Sad тест {label} {}-{stamp}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn pack_identity_prefers_source_over_duplicate_title() {
+        let mut pack = Profile::madrid();
+        pack.kind = ProfileKind::Modpack;
+        pack.name = "Сборка".into();
+        let mut list = vec![pack.clone()];
+        pack.source = "curseforge:123".into();
+        list.push(pack);
+        assert_eq!(find_modpack_profile(&list, "Сборка", "curseforge:123"), Some(1));
+        assert_eq!(find_modpack_profile(&list, "Новое имя", "curseforge:123"), Some(1));
+        assert_eq!(find_modpack_profile(&list[..1], "Сборка", "modrinth:123"), Some(0));
+        assert_eq!(find_modpack_profile(&list[1..], "Сборка", "modrinth:123"), None);
+        assert_eq!(find_modpack_profile(&list[1..], "Сборка", "curseforge:456"), None);
+    }
+
+    #[test]
+    fn pack_retry_keeps_downloads_and_never_clears_an_external_folder() {
+        let base = scratch("сборки");
+        let managed = base.join("profiles");
+        let root = managed.join("pack-a");
+        let other = base.join("Выбранная папка");
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(root.join("mods/скачан.jar"), b"keep").unwrap();
+        std::fs::write(other.join("документ.txt"), b"mine").unwrap();
+        let mut profile = Profile::madrid();
+        profile.kind = ProfileKind::Modpack;
+        profile.id = "pack-a".into();
+        profile.pack_file = "42".into();
+        prepare_pack_dir(&managed, &root, &profile, Some("42")).unwrap();
+        assert!(root.join(crate::mods::PACK_PENDING).is_file());
+        assert_eq!(std::fs::read(root.join("mods/скачан.jar")).unwrap(), b"keep");
+        assert!(prepare_pack_dir(&managed, &other, &profile, Some("41")).is_err());
+        assert_eq!(std::fs::read(other.join("документ.txt")).unwrap(), b"mine");
+        assert!(!other.join(crate::mods::PACK_PENDING).exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn local_jar_import_preserves_good_files_on_bad_input_and_replaces_hardlinks() {
+        use std::io::Write;
+        let root = scratch("локальный мод");
+        let mods = root.join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let source = root.join("Мой мод.JAR");
+        let dest = mods.join("Мой мод.jar");
+        let sibling = root.join("другая сборка.jar");
+        std::fs::write(&dest, b"keep").unwrap();
+        std::fs::hard_link(&dest, &sibling).unwrap();
+        for bytes in [b"".as_slice(), b"<html>403</html>", b"PK\x03\x04broken zip with no directory"] {
+            std::fs::write(&source, bytes).unwrap();
+            assert!(import_jar(&mods, &source).is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        }
+        let make_zip = |empty: bool| {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+            if !empty {
+                z.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(b"{}").unwrap();
+            }
+            z.finish().unwrap();
+        };
+        make_zip(true);
+        assert!(import_jar(&mods, &source).is_err());
+        make_zip(false);
+        import_jar(&mods, &source).unwrap();
+        import_jar(&mods, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&source).unwrap());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&mods).unwrap().count(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn ids_are_short_and_clean() {

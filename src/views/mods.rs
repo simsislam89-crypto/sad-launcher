@@ -120,7 +120,7 @@ impl Launcher {
 
     fn catalog(&mut self, ui: &mut Ui, skin: &Skin, spec: &crate::loader::Spec) {
         let busy = self.search.busy;
-        let download_busy = self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false);
+        let download_busy = self.build_busy() || self.mod_task.as_ref().is_some_and(|t| !t.finished);
         let kind_idx = self.search.kind.min(mods::KINDS.len() - 1);
         let kind = mods::KINDS[kind_idx].0;
         let mut search_now = false;
@@ -132,18 +132,15 @@ impl Launcher {
         // Another build became active: its Minecraft/loader need other results.
         let spec_key = format!("{}|{}", spec.mc, spec.loader.id());
         if self.search.spec_key != spec_key {
-            self.search.spec_key = spec_key;
-            if !self.search.results.is_empty() || self.search.searched {
-                self.search.reset();
-                search_now = true;
-            }
+            self.search.reset();
+            search_now = true;
         }
         // Nothing loaded yet (first open, or a filter changed): fetch.
         if !busy && !self.search.searched && self.search.results.is_empty() {
             search_now = true;
         }
         // A stale first page refreshes itself quietly on return.
-        if !busy
+        if !busy && self.search.error.is_none() && self.search.typed_at.is_none()
             && !self.search.results.is_empty()
             && self.catalog_at.elapsed() >= Duration::from_secs(600)
             && self.search.offset <= mods::page_size("modrinth")
@@ -170,7 +167,7 @@ impl Launcher {
             let maps_only_cf = kind == mods::KIND_MAP;
             for (idx, icon, label) in [(1usize, Icon::Modrinth, "Modrinth"), (0, Icon::CurseForge, "CurseForge")] {
                 let selected = if maps_only_cf { idx == 0 } else { self.search.source == idx };
-                if widgets::chip_icon(ui, skin, icon, label, selected).clicked() && self.search.source != idx {
+                if widgets::chip_icon(ui, skin, icon, label, selected).clicked() && !maps_only_cf && self.search.source != idx {
                     self.search.source = idx;
                     self.search.category.clear();
                     self.search.reset();
@@ -225,14 +222,12 @@ impl Launcher {
         );
         // Search as you type: fires after a short pause, not per keystroke.
         if let Some(at) = self.search.typed_at {
-            if at.elapsed() >= Duration::from_millis(420) {
+            let delay = Duration::from_millis(420).saturating_sub(at.elapsed());
+            if delay.is_zero() {
                 search_now = true;
             } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(420) - at.elapsed());
+                ui.ctx().request_repaint_after(delay);
             }
-        }
-        if search_now {
-            self.search.typed_at = None;
         }
         ui.add_space(4.0);
         let hint = match kind {
@@ -249,12 +244,18 @@ impl Launcher {
             theme::card_frame(skin).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(
+                    widgets::lead_text(ui, 112.0,
                         RichText::new(truncate(&err, 200)).font(theme::body(12.0)).color(skin.red()),
-                    ).wrap());
+                        true,
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::button_sized(ui, skin, "Повторить", Btn::Outline, true, 26.0, 11.0, 10.0).clicked() {
-                            search_now = true;
+                            // Repeat the failed page without discarding earlier results.
+                            if self.search.typed_at.is_some() {
+                                search_now = true;
+                            } else {
+                                load_more = true;
+                            }
                         }
                     });
                 });
@@ -332,7 +333,7 @@ impl Launcher {
                                 theme::mono(10.0),
                                 skin.faint(),
                             );
-                        } else if ui.is_rect_visible(sentinel) {
+                        } else if self.search.can_load_more() && ui.is_rect_visible(sentinel) {
                             load_more = true;
                         }
                     } else {
@@ -349,6 +350,7 @@ impl Launcher {
             self.open_detail(hit);
         }
         if search_now {
+            self.search.typed_at = None;
             self.search.offset = 0;
             self.start_search(ui.ctx());
         } else if load_more {

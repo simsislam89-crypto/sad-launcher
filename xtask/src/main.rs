@@ -9,7 +9,7 @@
 //! 3. собирает установщик → `Установить Sad Launcher.exe` и
 //!    `site/download/SadLauncherSetup.exe`;
 //! 4. пишет `site/version.json` (версия из Cargo.toml + размер установщика)
-//!    — по нему лаунчеры у пользователей предлагают «Обновиться».
+//!    и синхронизирует версию в разметке сайта и шаблоне Info.plist.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -91,6 +91,31 @@ fn version_json(version: &str, size: u64) -> String {
     )
 }
 
+fn replace_version(text: &str, before: &str, after: &str, version: &str) -> Option<String> {
+    let (head, rest) = text.split_once(before)?;
+    let (old, tail) = rest.split_once(after)?;
+    if old.is_empty() || old.contains(['\n', '\r', '<', '"']) {
+        return None;
+    }
+    Some(format!("{head}{before}{version}{after}{tail}"))
+}
+
+fn sync_site_version(root: &Path, version: &str) -> Result<(), String> {
+    for (name, before, after) in [
+        ("site/index.html", r#""softwareVersion": ""#, "\""),
+        ("site/download/install-macos.command", "<key>CFBundleShortVersionString</key><string>", "</string>"),
+    ] {
+        let path = root.join(name);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
+        let updated = replace_version(&text, before, after, version)
+            .ok_or_else(|| format!("В {name} не найдена версия приложения"))?;
+        if updated != text {
+            std::fs::write(path, updated).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn dist() -> Result<(), String> {
     let root = root();
     let exe = std::env::consts::EXE_SUFFIX;
@@ -117,6 +142,7 @@ fn dist() -> Result<(), String> {
 
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| format!("Cargo.toml: {e}"))?;
     let version = package_version(&manifest).ok_or("в Cargo.toml нет version")?;
+    sync_site_version(&root, &version)?;
     let size = std::fs::metadata(&setup).map_err(|e| e.to_string())?.len();
     std::fs::write(root.join("site").join("version.json"), version_json(&version, size))
         .map_err(|e| format!("site/version.json: {e}"))?;
@@ -140,6 +166,14 @@ mod tests {
     fn reads_package_version_not_dependency_versions() {
         let manifest = "[package]\nname = \"sad-launcher\"\nversion = \"0.7.3\"\n\n[workspace]\nmembers = [\"xtask\"]\n\n[dependencies]\ntokio = { version = \"1\" }\n";
         assert_eq!(package_version(manifest).as_deref(), Some("0.7.3"));
+    }
+
+    #[test]
+    fn release_updates_only_the_version_value() {
+        let html = r#"{"softwareVersion": "0.7.10", "note": "0.7.10"}"#;
+        let result = replace_version(html, r#""softwareVersion": ""#, "\"", "0.7.16");
+        assert_eq!(result.as_deref(), Some(r#"{"softwareVersion": "0.7.16", "note": "0.7.10"}"#));
+        assert!(replace_version("broken", "missing", "\"", "0.7.16").is_none());
     }
 
     #[test]

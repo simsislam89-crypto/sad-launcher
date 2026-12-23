@@ -22,7 +22,8 @@ impl Launcher {
         let mut make_shortcut = false;
         let mut uninstall = false;
         // Java of the ACTIVE build, from its release — no file reads per frame.
-        let required = java::required_for(&self.active_spec().mc);
+        let profile = crate::profiles::get_active_profile(&self.cfg);
+        let required = java::required_for(&profile.mc_version);
 
         widgets::header(
             ui,
@@ -85,7 +86,7 @@ impl Launcher {
                 ui.add_space(4.0);
                 theme::card_frame(skin).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let spec = self.active_spec();
+                    let spec = profile.spec();
                     let java_now = crate::java::fitting_cached(required, spec.loader).or_else(|| self.shared.java());
                     let java_busy = self.java_task.as_ref().map(|t| !t.finished).unwrap_or(false);
                     ui.horizontal(|ui| {
@@ -211,8 +212,11 @@ impl Launcher {
                             self.cfg.memory_mb = 8192;
                             save = true;
                         }
+                        let mem = crate::launch::effective_memory_mb(
+                            self.cfg.memory_mb, profile.recommended_ram_mb, crate::platform::total_ram_mb(),
+                        );
                         ui.label(
-                            RichText::new("Xms = половина Xmx")
+                            RichText::new(format!("Xms {} МБ · Xmx {mem} МБ", crate::launch::initial_heap_mb(mem)))
                                 .font(theme::mono(9.0))
                                 .color(skin.faint()),
                         );
@@ -261,18 +265,25 @@ impl Launcher {
                 ui.add_space(4.0);
                 theme::card_frame(skin).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    field_row(
+                    let changed = field_row(
                         ui,
                         skin,
                         "API-ключ",
-                        "Ключ не нужен: CurseForge идёт через публичное зеркало",
+                        "Необязательно",
                         &mut self.cfg.cf_api_key,
                         true,
                     );
+                    if changed {
+                        self.search.cache.retain(|key, _| !key.starts_with("curseforge|"));
+                        if self.search.source == 0 || crate::mods::KINDS.get(self.search.kind)
+                            .is_some_and(|(kind, _)| *kind == crate::mods::KIND_MAP) {
+                            self.search.reset();
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Без ключа всё работает через api.curse.tools (публичное зеркало). Ключ нужен только для прямых вызовов api.curseforge.com.",
+                            "Ключ получает только api.curseforge.com. Без ключа или при отказе API каталог загружается через api.curse.tools.",
                         )
                         .font(theme::body(11.0))
                         .color(skin.faint()),
@@ -813,8 +824,9 @@ fn field_row(
     hint: &str,
     buf: &mut String,
     secret: bool,
-) {
+) -> bool {
     let field_w = (ui.available_width() - 180.0).clamp(240.0, 460.0);
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(label)
@@ -826,7 +838,7 @@ fn field_row(
                 Vec2::new(field_w, 34.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    widgets::text_field(
+                    changed = widgets::text_field(
                         ui,
                         skin,
                         &format!("field-{label}"),
@@ -838,9 +850,10 @@ fn field_row(
                             lead: 8.0,
                             secret,
                         },
-                    );
+                    ).changed();
                 },
             );
         });
     });
+    changed
 }

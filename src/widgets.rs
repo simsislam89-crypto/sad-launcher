@@ -144,7 +144,7 @@ pub fn button_icon(
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), skin.ink());
     let icon_sz = (font_size + 1.0).clamp(10.0, 15.0);
-    let gap = 6.0;
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
     let width = pad * 2.0 + icon_sz + gap + galley.size().x;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
@@ -506,7 +506,7 @@ pub fn stat(ui: &mut Ui, skin: &Skin, label: &str, value: &str) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(egui::RichText::new(label).font(theme::mono(9.5)).color(skin.faint()));
-        ui.label(egui::RichText::new(value).font(theme::display(21.0)).color(skin.ink()));
+        ui.add(egui::Label::new(egui::RichText::new(value).font(theme::display(21.0)).color(skin.ink())).truncate());
     });
 }
 
@@ -518,11 +518,11 @@ pub fn kv_row(ui: &mut Ui, skin: &Skin, key: &str, value: &str, mono_value: bool
                 .color(skin.dim()),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
+            ui.add(egui::Label::new(
                 egui::RichText::new(value)
                     .font(if mono_value { theme::mono(11.5) } else { theme::body(13.0) })
                     .color(skin.ink()),
-            );
+            ).truncate());
         });
     });
 }

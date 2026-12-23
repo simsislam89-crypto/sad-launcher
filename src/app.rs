@@ -261,6 +261,7 @@ pub enum PackCheck {
 }
 
 pub struct ModTask {
+    pub profile_id: String,
     pub title: String,
     pub kind: String,
     pub done: u64,
@@ -303,6 +304,7 @@ impl ModTask {
                 Ok(ModEvent::Bytes { done, total }) => self.bytes = (done, total),
                 Ok(ModEvent::File(name)) => self.last_file = name,
                 Ok(ModEvent::PackMeta { profile_id, spec }) => {
+                    self.profile_id.clone_from(&profile_id);
                     self.pack_meta = Some((profile_id, spec));
                 }
                 Ok(ModEvent::Warn(w)) => self.warn = Some(w),
@@ -482,6 +484,14 @@ impl BuildTask {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => {
                     if !self.finished {
+                        if self.done < self.total {
+                            let message = if self.cancel.load(Ordering::Relaxed) {
+                                "Отменено"
+                            } else {
+                                "Загрузка прервана"
+                            };
+                            self.error = Some(message.into());
+                        }
                         self.finished = true;
                     }
                     return false;
@@ -502,14 +512,16 @@ pub enum UpdateStatus {
 }
 
 /// One finished catalog request. `gen` ties it to the request that is
-/// current in the UI — answers to older requests only feed the cache.
+/// current in the UI. Late answers must not overwrite either cache.
 pub struct SearchResult {
     pub gen: u64,
     pub offset: usize,
     pub key: String,
     pub source: String,
     pub prefetch: bool,
-    pub result: Result<Vec<ModHit>, String>,
+    pub result: Result<mods::SearchPage, String>,
+    pub saved: Option<mods::SearchPage>,
+    snapshot: Option<crate::curse::SavedPage>,
 }
 
 pub struct SearchState {
@@ -531,7 +543,7 @@ pub struct SearchState {
     /// Bumped on every new request; stale answers are ignored.
     pub gen: u64,
     /// Fetched pages by request key: flipping chips back is instant.
-    pub cache: HashMap<String, (Instant, Vec<ModHit>)>,
+    pub cache: HashMap<String, (Instant, mods::SearchPage)>,
     /// When the first page of the current results appeared (card fade-in).
     pub shown_at: Instant,
     /// Last keystroke in the search field — search fires after a pause.
@@ -569,10 +581,43 @@ impl SearchState {
 
     /// Clears results for a new query/filter; the next search starts at 0.
     pub fn reset(&mut self) {
+        self.gen += 1;
+        self.busy = false;
+        self.typed_at = None;
         self.offset = 0;
         self.exhausted = false;
         self.searched = false;
         self.results.clear();
+        self.error = None;
+    }
+
+    pub fn can_load_more(&self) -> bool {
+        !self.busy && !self.exhausted && self.error.is_none() && self.typed_at.is_none()
+    }
+
+    fn accept_result(&mut self, r: &SearchResult) -> bool {
+        if r.gen != self.gen || self.typed_at.is_some() {
+            return false;
+        }
+        if let Ok(page) = &r.result {
+            if let Some(snapshot) = &r.snapshot {
+                snapshot.save(page);
+            }
+            self.cache.insert(r.key.clone(), (Instant::now(), page.clone()));
+        }
+        !r.prefetch
+    }
+
+    fn apply_page(&mut self, offset: usize, source: &str, page: mods::SearchPage) {
+        self.exhausted = page.primary_len < mods::page_size(source);
+        self.offset = offset + page.primary_len;
+        if offset == 0 {
+            self.results = page.hits;
+            self.shown_at = Instant::now();
+        } else {
+            let mut known: HashSet<_> = self.results.iter().map(|h| h.id.clone()).collect();
+            self.results.extend(page.hits.into_iter().filter(|h| known.insert(h.id.clone())));
+        }
         self.error = None;
     }
 }
@@ -856,6 +901,18 @@ impl Launcher {
         // one stat instead of re-listing hundreds of jars every second.
         // Every 30 s the list is re-read anyway (a jar overwritten in place).
         let dir = self.cfg.mods_dir();
+        // The on-disk marker belongs to this instance. A successful single
+        // mod, switching profiles or restarting cannot dismiss a failed pack.
+        if self.mod_task.as_ref().is_none_or(|t| t.kind != mods::KIND_MODPACK) {
+            if dir.parent().is_some_and(|p| p.join(mods::PACK_PENDING).exists()) {
+                if self.pack_incomplete.as_ref().is_none_or(|(id, _, _)| id != &self.cfg.active_profile) {
+                    let profile = crate::profiles::get_active_profile(&self.cfg);
+                    self.pack_incomplete = Some((profile.id, profile.name, "установка прервана".into()));
+                }
+            } else {
+                self.pack_incomplete = None;
+            }
+        }
         let stamp = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
         let fresh = self.mods_full_at.elapsed() < Duration::from_secs(30)
             && self
@@ -1070,7 +1127,7 @@ impl Launcher {
             self.toast("Модпак ставится кнопкой «Скачать»");
             return;
         }
-        if self.build.iter().any(|e| e.slug == hit.slug && e.source == hit.source) {
+        if self.build.iter().any(|e| e.source == hit.source && (e.id == hit.id || e.slug == hit.slug)) {
             self.toast("Уже в сборке");
             return;
         }
@@ -1095,7 +1152,7 @@ impl Launcher {
     }
 
     pub fn start_build_install(&mut self, ctx: &egui::Context) {
-        if self.build_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+        if self.build_busy() || self.mod_task.as_ref().is_some_and(|t| !t.finished) {
             self.toast("Сборка уже ставится");
             return;
         }
@@ -1140,6 +1197,7 @@ impl Launcher {
                 let res = mods::install(&client, &cfg, &hit, &spec, &entry.kind, &cancel_task, &mut noop)
                     .await
                     .map_err(|e| format!("{}: {e:#}", entry.title));
+                let failed = res.is_err();
                 let ev = match res {
                     Ok(p) => BuildEvent::Ok(p),
                     Err(e) => BuildEvent::Err(e),
@@ -1148,6 +1206,9 @@ impl Launcher {
                     break;
                 }
                 ctx.request_repaint();
+                if failed {
+                    break;
+                }
             }
         });
         self.build_task = Some(BuildTask {
@@ -1364,7 +1425,14 @@ impl Launcher {
                 app.search.query = q;
             }
         }
-        app.start_search(&ctx);
+        if app.tab == Tab::Mods {
+            if std::env::var_os("MADRID_SECOND_INSTANCE").is_some()
+                && std::env::var("MADRID_DEV_SOURCE").as_deref() == Ok("curseforge")
+            {
+                app.search.source = 0;
+            }
+            app.start_search(&ctx);
+        }
         app.nav_history.push(NavEntry {
             tab: app.tab,
             mods_page: app.mods_page,
@@ -1422,7 +1490,8 @@ impl Launcher {
             UpdateStatus::Offline => ("Нет связи с GitHub · попробуйте позже".to_string(), skin.red()),
         };
         let found = matches!(self.update_status, UpdateStatus::Found(_));
-        let checking = matches!(self.update_status, UpdateStatus::Checking);
+        let checking = matches!(self.update_status, UpdateStatus::Checking)
+            || self.update_task.as_ref().is_some_and(|t| !t.finished);
         let mut clicked = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(text).font(theme::body(12.5)).color(color));
@@ -1436,6 +1505,11 @@ impl Launcher {
             if found {
                 if let Some(info) = self.update_info.clone() {
                     self.update_dismissed = false;
+                    self.update_shown_at = Some(Instant::now());
+                    if self.cfg.skip_update_version == info.version {
+                        self.cfg.skip_update_version.clear();
+                        self.save_cfg();
+                    }
                     self.start_update_download(&ctx, info);
                 }
             } else {
@@ -1482,6 +1556,12 @@ impl Launcher {
     }
 
     pub fn invalidate_profile_state(&mut self) {
+        self.touch_mods();
+        self.launch_after_mods = None;
+        self.pending_target = None;
+        if let Some(task) = self.install.as_mut() {
+            task.auto_launch = false;
+        }
         self.shared.set_cfg(self.cfg.clone());
         self.shared.set_last_crash(None);
     }
@@ -1660,6 +1740,7 @@ impl Launcher {
     /// request always wins: nothing waits for an older one to finish.
     pub fn start_search(&mut self, ctx: &egui::Context) {
         let (query, source, kind, sort, spec, category) = self.search_request();
+        self.search.spec_key = format!("{}|{}", spec.mc, spec.loader.id());
         let offset = self.search.offset;
         self.search.gen += 1;
         let gen = self.search.gen;
@@ -1696,9 +1777,13 @@ impl Launcher {
         let cfg = self.cfg.clone();
         let ctx = ctx.clone();
         net::spawn(async move {
-            let result = mods::search(&net::client(), &cfg, &query, &source, &spec, &kind, &sort, &category, offset)
+            let result = mods::search_page(&net::client(), &cfg, &query, &source, &spec, &kind, &sort, &category, offset)
                 .await
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| if source == "curseforge" { e.to_string() } else { format!("{e:#}") });
+            let snapshot = (source == "curseforge" && offset == 0).then(|| {
+                crate::curse::SavedPage::new(&config::data_dir().join("meta"), &kind, !query.is_empty(), &key)
+            });
+            let saved = snapshot.as_ref().filter(|_| result.is_err()).and_then(|page| page.load());
             let _ = tx.send(SearchResult {
                 gen,
                 offset,
@@ -1706,6 +1791,8 @@ impl Launcher {
                 source,
                 prefetch,
                 result,
+                saved,
+                snapshot,
             });
             ctx.request_repaint();
         });
@@ -1713,41 +1800,28 @@ impl Launcher {
 
     /// Quietly fetches the next page into the cache: «Показать ещё» is instant.
     fn prefetch_next(&mut self, ctx: &egui::Context) {
-        if self.search.exhausted || self.search.results.is_empty() {
+        if self.tab != Tab::Mods || !self.search.can_load_more() || self.search.results.is_empty() {
             return;
         }
         let (query, source, kind, sort, spec, category) = self.search_request();
+        // Avoid speculative requests to the shared CurseForge mirror.
+        if source == "curseforge" {
+            return;
+        }
         let offset = self.search.offset;
         let key = Self::search_key(&query, &source, &kind, &sort, &spec, &category, offset);
-        if self.search.cache.contains_key(&key) {
+        if self.search.cache.get(&key).is_some_and(|(at, _)| at.elapsed() < CACHE_TTL) {
             return;
         }
         self.spawn_search(ctx, self.search.gen, offset, key, true, query, source, kind, sort, spec, category);
     }
 
-    fn apply_search(&mut self, offset: usize, source: &str, result: Result<Vec<ModHit>, String>) {
+    fn apply_search(&mut self, offset: usize, source: &str, result: Result<mods::SearchPage, String>) {
         self.search.busy = false;
         self.search.searched = true;
         match result {
-            Ok(list) => {
-                let fresh = list.len();
-                self.search.exhausted = fresh < mods::page_size(source);
-                if offset > 0 {
-                    let known: HashSet<(String, String)> = self
-                        .search
-                        .results
-                        .iter()
-                        .map(|h| (h.source.clone(), h.id.clone()))
-                        .collect();
-                    self.search
-                        .results
-                        .extend(list.into_iter().filter(|h| !known.contains(&(h.source.clone(), h.id.clone()))));
-                } else {
-                    self.search.results = list;
-                    self.search.shown_at = Instant::now();
-                }
-                self.search.offset = offset + fresh;
-                self.search.error = None;
+            Ok(page) => {
+                self.search.apply_page(offset, source, page);
                 self.catalog_at = Instant::now();
             }
             Err(e) => {
@@ -1761,14 +1835,18 @@ impl Launcher {
 
     fn drain_search(&mut self, ctx: &egui::Context) {
         while let Ok(r) = self.search_rx.try_recv() {
-            if let Ok(hits) = &r.result {
-                self.search.cache.insert(r.key.clone(), (Instant::now(), hits.clone()));
-            }
-            if r.prefetch || r.gen != self.search.gen {
+            if !self.search.accept_result(&r) {
                 continue;
             }
             let ok = r.result.is_ok();
             self.apply_search(r.offset, &r.source, r.result);
+            if let Some(page) = r.saved {
+                self.search.results = page.hits;
+                self.search.shown_at = Instant::now();
+                if let Some(message) = self.search.error.as_mut() {
+                    *message = format!("Показаны сохранённые результаты. {message}");
+                }
+            }
             if ok {
                 self.prefetch_next(ctx);
                 // With the catalog on screen, icons of the next rows start
@@ -1972,7 +2050,7 @@ impl Launcher {
         }
         let (source, id) = (open.source.clone(), open.id.clone());
         let (downloads, updated) = (open.downloads, open.updated.clone());
-        let lists = std::iter::once(&mut self.search.results).chain(self.search.cache.values_mut().map(|(_, v)| v));
+        let lists = std::iter::once(&mut self.search.results).chain(self.search.cache.values_mut().map(|(_, v)| &mut v.hits));
         for list in lists {
             for h in list.iter_mut().filter(|h| h.source == source && h.id == id) {
                 h.downloads = downloads;
@@ -2084,8 +2162,12 @@ impl Launcher {
         }
     }
 
+    pub fn build_busy(&self) -> bool {
+        self.build_task.as_ref().is_some_and(|t| !t.finished)
+    }
+
     pub fn start_mod_install(&mut self, ctx: &egui::Context, hit: ModHit) {
-        if self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+        if self.build_busy() || self.mod_task.as_ref().is_some_and(|t| !t.finished) {
             self.toast("Уже скачивается");
             return;
         }
@@ -2112,6 +2194,7 @@ impl Launcher {
             }
         });
         self.mod_task = Some(ModTask {
+            profile_id: self.cfg.active_profile.clone(),
             title,
             kind,
             done: 0,
@@ -2142,9 +2225,16 @@ impl Launcher {
             self.toast("Игра уже запущена");
             return;
         }
-        if self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+        if let Some(task) = self.mod_task.as_ref().filter(|t| !t.finished) {
+            if task.profile_id != self.cfg.active_profile {
+                self.toast("Дождитесь загрузки другой сборки");
+                return;
+            }
             self.launch_after_mods = Some(target);
             self.toast("Сборка ещё скачивается — игра откроется сама");
+            return;
+        }
+        if self.launch_blocked() {
             return;
         }
         self.shared.set_last_crash(None);
@@ -2165,9 +2255,7 @@ impl Launcher {
             if !t.finished {
                 if t.spec == spec {
                     t.auto_launch = true;
-                    if target.is_some() {
-                        self.pending_target = target;
-                    }
+                    self.pending_target = target;
                     self.toast("Ещё ставлю — игра откроется сама");
                 } else {
                     self.toast("Дождись окончания установки");
@@ -2213,7 +2301,7 @@ impl Launcher {
         let mut key_ids = ids.clone();
         key_ids.sort();
         let key = format!("{}|{}", self.cfg.active_profile, key_ids.join(","));
-        if !self.deps_tried.insert(key) || self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
+        if self.build_busy() || !self.deps_tried.insert(key) || self.mod_task.as_ref().is_some_and(|t| !t.finished) {
             self.toast(format!("Игре не хватает модов: {}", ids.join(", ")));
             return;
         }
@@ -2249,6 +2337,7 @@ impl Launcher {
         self.toast(format!("Не хватает модов ({}) — докачиваю и перезапускаю", ids.len()));
         self.launch_after_mods = Some(None);
         self.mod_task = Some(ModTask {
+            profile_id: self.cfg.active_profile.clone(),
             title: format!("Недостающие моды: {}", ids.join(", ")),
             kind: mods::KIND_MOD.into(),
             done: 0,
@@ -2287,6 +2376,7 @@ impl Launcher {
         self.toast("Сборке не хватает FTB-модов — докачиваю с CurseForge");
         self.launch_after_mods = Some(target);
         self.mod_task = Some(ModTask {
+            profile_id: self.cfg.active_profile.clone(),
             title: "FTB-моды для сборки".into(),
             kind: mods::KIND_MOD.into(),
             done: 0,
@@ -2311,8 +2401,22 @@ impl Launcher {
         }
     }
 
+    fn launch_blocked(&mut self) -> bool {
+        if self.build_busy() {
+            self.toast("Дождитесь установки модов");
+        } else if self.cfg.instance_dir().join(mods::PACK_PENDING).exists() {
+            self.toast("Модпак установлен не полностью. Нажмите «Докачать» на старте");
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Launches the selected version, optionally joining `addr` directly.
     pub fn launch_to(&mut self, addr: Option<&str>) {
+        if self.launch_blocked() {
+            return;
+        }
         let id = self.cfg.selected_version.clone();
         if id.is_empty() {
             self.play(addr.map(String::from));
@@ -2341,7 +2445,7 @@ impl Launcher {
     /// Removes every custom build and modpack (and loader versions only
     /// they used). The main Madrid build stays.
     pub fn delete_all_builds(&mut self) {
-        let busy = self.install.as_ref().map(|t| !t.finished).unwrap_or(false)
+        let busy = self.build_busy() || self.install.as_ref().map(|t| !t.finished).unwrap_or(false)
             || self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false);
         if busy {
             self.toast("Дождись окончания загрузки");
@@ -2454,15 +2558,14 @@ impl Launcher {
                 if task.ok {
                     self.refresh_installed();
                     self.toast(format!("Готово: {}", task.spec.title()));
+                    let target = self.pending_target.take();
                     if task.auto_launch && task.spec == self.active_spec() {
                         // Launch the exact id just installed — never loops
                         // back into another install if something is off.
                         self.cfg.selected_version = task.version.clone();
                         self.save_cfg();
-                        let target = self.pending_target.take();
-                        if self.mod_task.as_ref().map(|t| !t.finished).unwrap_or(false) {
-                            self.launch_after_mods = Some(target);
-                            self.toast("Клиент готов — докачиваю моды, потом запущу");
+                        if self.mod_task.as_ref().is_some_and(|t| !t.finished) {
+                            self.play(target);
                         } else {
                             self.launch_to(target.as_deref());
                         }
@@ -2518,8 +2621,9 @@ impl Launcher {
         let mut mod_finished = false;
         let mut pack_meta: Option<(String, Spec)> = None;
         if let Some(task) = self.mod_task.as_mut() {
+            let still_selected = task.profile_id == self.cfg.active_profile;
             let active = task.pump();
-            pack_meta = task.pack_meta.take();
+            pack_meta = task.pack_meta.take().filter(|_| still_selected);
             if task.finished {
                 mod_finished = true;
             } else {
@@ -2529,9 +2633,12 @@ impl Launcher {
         if let Some((profile_id, spec)) = pack_meta {
             let mut cfg = self.cfg.clone();
             if crate::profiles::switch_profile(&mut cfg, &profile_id).is_ok() {
+                // A click during the metadata request belongs to this pack.
+                // An older Minecraft install must not start the new profile.
+                let queued = self.launch_after_mods.take();
                 self.cfg = cfg;
-                self.shared.set_cfg(self.cfg.clone());
-                self.touch_mods();
+                self.invalidate_profile_state();
+                self.launch_after_mods = queued;
             }
             // The pack's own Minecraft + loader download right away, in
             // parallel with its mods — «Играть» later just runs it.
@@ -2546,17 +2653,17 @@ impl Launcher {
         if mod_finished {
             if let Some(task) = self.mod_task.take() {
                 self.touch_mods();
-                if task.error.is_none() && task.warn.is_none() {
-                    if self.pack_incomplete.as_ref().map(|(id, _, _)| id == &self.cfg.active_profile).unwrap_or(false) {
-                        self.pack_incomplete = None;
-                    }
+                if task.kind == mods::KIND_MODPACK && task.profile_id == self.cfg.active_profile
+                    && self.cfg.instance_dir().join(mods::PACK_PENDING).exists()
+                {
+                    let message = task.warn.clone().unwrap_or_else(|| "установка прервана".into());
+                    self.pack_incomplete = Some((task.profile_id.clone(), task.title.clone(), message));
                 }
-                if let Some(target) = self.launch_after_mods.take() {
+                if let Some(target) = self.launch_after_mods.take().filter(|_| task.profile_id == self.cfg.active_profile) {
                     if let Some(err) = &task.error {
                         self.toast(format!("Моды не скачались: {err}"));
                     } else if let Some(w) = &task.warn {
-                        self.pack_incomplete = Some((self.cfg.active_profile.clone(), task.title.clone(), w.clone()));
-                        self.toast(format!("Модпак «{}» неполный: {w}", task.title));
+                        self.toast(format!("Не всё скачалось. {w}"));
                     } else {
                         self.toast("Моды на месте — запускаю");
                         self.play(target);
@@ -2568,7 +2675,6 @@ impl Launcher {
                             checks.clear();
                         }
                         if let Some(w) = &task.warn {
-                            self.pack_incomplete = Some((self.cfg.active_profile.clone(), task.title.clone(), w.clone()));
                             self.toast(format!("Модпак «{}»: {w}", task.title));
                         } else {
                             self.toast(format!("Модпак «{}» готов — жми «Играть»", task.title));
@@ -2689,11 +2795,14 @@ impl Launcher {
                                     self.save_cfg();
                                 }
                             }
-                            self.update_info = Some(info);
                             self.update_shown_at = Some(Instant::now());
                         }
+                        // The skip setting hides the banner only. Settings
+                        // must still have a download target after a restart.
+                        self.update_info = Some(info);
                     }
                     Ok(None) => {
+                        self.update_info = None;
                         self.update_status = UpdateStatus::Latest;
                         if manual {
                             self.toast(format!("Установлена последняя версия {VERSION}"));
@@ -2708,8 +2817,7 @@ impl Launcher {
                 }
             }
         }
-        if self.update_info.is_none()
-            && self.update_rx.is_none()
+        if self.update_rx.is_none()
             && self.update_task.is_none()
             && self.update_checked_at.elapsed() > Duration::from_secs(6 * 3600)
         {
@@ -4874,6 +4982,77 @@ pub fn java_label(java: &Option<JavaInfo>) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize_join_address;
+
+    #[test]
+    fn switching_catalog_invalidates_pending_page() {
+        let mut s = super::SearchState::new();
+        s.busy = true;
+        s.gen = 9;
+        s.offset = 40;
+        s.reset();
+        assert!(!s.busy && s.gen != 9);
+        assert_eq!(s.offset, 0);
+    }
+
+    #[test]
+    fn late_search_does_not_replace_the_offline_page() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("sad-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot = |key: &str| crate::curse::SavedPage::new(&dir, "mod", true, key);
+        let reply = |gen, key: &str| SearchResult {
+            gen, key: key.into(), offset: 0, source: "curseforge".into(), prefetch: false,
+            result: Ok(mods::SearchPage {
+                hits: vec![ModHit { id: key.into(), ..Default::default() }], primary_len: 1,
+            }),
+            saved: None, snapshot: Some(snapshot(key)),
+        };
+        let mut state = SearchState::new();
+        state.reset();
+        assert!(state.accept_result(&reply(1, "новое")));
+        assert!(!state.accept_result(&reply(0, "старое")));
+        assert!(!state.cache.contains_key("старое"));
+        assert_eq!(snapshot("новое").load().unwrap().hits[0].id, "новое");
+        assert!(snapshot("старое").load().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn smart_results_and_403_do_not_skip_or_loop_pages() {
+        let mut s = super::SearchState::new();
+        let page = |range: std::ops::Range<usize>, primary_len| crate::mods::SearchPage {
+            hits: range.map(|id| crate::mods::ModHit { id: id.to_string(), ..Default::default() }).collect(),
+            primary_len,
+        };
+        s.apply_page(0, "curseforge", page(0..58, 40));
+        assert_eq!(s.offset, 40);
+        s.error = Some("HTTP 403".into());
+        assert!(!s.can_load_more());
+        s.apply_page(s.offset, "curseforge", page(40..80, 40));
+        assert_eq!((s.offset, s.results.len()), (80, 80));
+        assert!(s.can_load_more());
+        s.typed_at = Some(std::time::Instant::now());
+        assert!(!s.can_load_more());
+        s.apply_page(0, "curseforge", page(0..52, 25));
+        assert!(s.exhausted);
+    }
+
+    #[test]
+    fn cancelled_batch_is_not_a_success() {
+        use super::*;
+        for cancelled in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(BuildEvent::Ok("one.jar".into())).unwrap();
+            drop(tx);
+            let mut task = BuildTask {
+                total: 2, done: 0, finished: false, error: None,
+                cancel: Arc::new(AtomicBool::new(cancelled)), last_file: String::new(), rx,
+            };
+            assert!(!task.pump());
+            assert_eq!(task.done, 1);
+            assert_eq!(task.error.as_deref(), Some(if cancelled { "Отменено" } else { "Загрузка прервана" }));
+        }
+    }
 
     #[test]
     fn normalize_join_address_accepts_bare_ip_and_rejects_garbage() {
